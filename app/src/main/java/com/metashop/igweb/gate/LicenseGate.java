@@ -71,14 +71,17 @@ public final class LicenseGate implements View.OnClickListener {
             "https://api.github.com/repos/" + OWNER + "/" + REPO + "/contents/Userkey.txt?ref=" + BRANCH;
     private static final String RAW_USERKEY =
             "https://raw.githubusercontent.com/" + OWNER + "/" + REPO + "/" + BRANCH + "/Userkey.txt";
+    private static final String BLOB_USERKEY =
+            "https://github.com/" + OWNER + "/" + REPO + "/blob/" + BRANCH + "/Userkey.txt";
     private static final String API_UPDATE =
             "https://api.github.com/repos/" + OWNER + "/" + REPO + "/contents/Update.json?ref=" + BRANCH;
     private static final String RAW_UPDATE =
             "https://raw.githubusercontent.com/" + OWNER + "/" + REPO + "/" + BRANCH + "/Update.json";
 
     private static final long TICK_MS = 60000L;            // periodic update re-check
-    private static final int  LICENSE_EVERY_TICKS = 3;     // license re-verify every 3rd tick
-    private static final long API_BLOCK_MS = 10 * 60000L;  // skip api.github.com after rate-limit
+    private static final int  LICENSE_EVERY_TICKS = 5;     // license re-verify every 5th tick (5 min)
+    private static final long API_BLOCK_MS = 60000L;       // retry api.github.com after 60s
+    private static final long RESUME_THROTTLE_MS = 90000L; // avoid re-checking on every photo-picker resume
 
     // ------------------------------------------------------------------ colors
 
@@ -120,8 +123,11 @@ public final class LicenseGate implements View.OnClickListener {
     private static volatile boolean verified;      // RAM only - never persisted
     private static volatile boolean updateActive;
     private static volatile int licenseState = LS_CHECKING;
+    private static volatile int consecutiveDenials = 0;
     private static volatile long apiBlockedUntil;
     private static volatile long lastCheckAt;
+    private static volatile long lastVerifiedAt;
+    private static volatile String lastVerifiedHwid = "";
     private static String hwid = "";
     private static UpdateInfo currentUpdate;
 
@@ -147,7 +153,11 @@ public final class LicenseGate implements View.OnClickListener {
         activity = new WeakReference<Activity>(a);
         main = new Handler(Looper.getMainLooper());
         if (hwid == null || hwid.length() == 0) hwid = computeHwid(a);
-        verified = false;
+        boolean keepVerified = hwid.equals(lastVerifiedHwid)
+                && lastVerifiedAt > 0L
+                && (System.currentTimeMillis() - lastVerifiedAt) < 30 * 60000L;
+        verified = keepVerified;
+        consecutiveDenials = 0;
         updateActive = false;
         currentUpdate = null;
         licenseState = LS_CHECKING;
@@ -167,13 +177,17 @@ public final class LicenseGate implements View.OnClickListener {
         applyUi();
         periodic = new Periodic();
         main.postDelayed(periodic, TICK_MS);
-        runCheck(true);
+        runCheck(true, !keepVerified);
     }
 
     /** Called from MainActivity.onResume. */
     public static void onResume(final Activity a) {
         if (!attached) { attach(a); return; }
-        runCheck(true);
+        if (verified && !updateActive && lastCheckAt > 0L
+                && (System.currentTimeMillis() - lastCheckAt) < RESUME_THROTTLE_MS) {
+            return;
+        }
+        runCheck(true, !verified);
     }
 
     /**
@@ -266,9 +280,12 @@ public final class LicenseGate implements View.OnClickListener {
 
     private static String safe(String s) { return s == null ? "" : s.trim(); }
 
-    /** Exact line-by-line match of the device HWID against Userkey.txt content. */
+    /** Flexible line-by-line / token match of the device HWID against Userkey.txt content. */
     static boolean matchHwid(final String fileText, final String deviceHwid) {
         if (fileText == null || deviceHwid == null || deviceHwid.length() == 0) return false;
+        final String targetUpper = deviceHwid.trim().toUpperCase(Locale.ROOT);
+        final String targetCompact = targetUpper.replace("-", "");
+        final String targetSpaced = targetUpper.replace('-', ' ');
         String[] lines = fileText.split("\\r\\n|\\r|\\n");
         for (int i = 0; i < lines.length; i++) {
             String t = lines[i];
@@ -276,9 +293,36 @@ public final class LicenseGate implements View.OnClickListener {
             if (t.length() > 0 && t.charAt(0) == '\uFEFF') t = t.substring(1); // strip BOM
             t = t.trim();
             if (t.length() == 0) continue;
-            if (t.equals(deviceHwid) || t.equalsIgnoreCase(deviceHwid)) return true;
+            final String low = t.toLowerCase(Locale.ROOT);
+            if (low.startsWith("//") || low.startsWith("revoked") || low.startsWith("blocked")
+                    || low.startsWith("disabled") || low.startsWith("ban")) {
+                continue;
+            }
+            if (t.equalsIgnoreCase(targetUpper)) return true;
+            final String upper = t.toUpperCase(Locale.ROOT);
+            if (containsHexToken(upper, targetUpper)) return true;
+            if (targetCompact.length() >= 16 && containsHexToken(upper, targetCompact)) return true;
+            if (!targetSpaced.equals(targetUpper) && containsHexToken(upper, targetSpaced)) return true;
         }
         return false;
+    }
+
+    private static boolean containsHexToken(final String lineUpper, final String tokenUpper) {
+        int idx = 0;
+        while (idx <= lineUpper.length() - tokenUpper.length()) {
+            int hit = lineUpper.indexOf(tokenUpper, idx);
+            if (hit < 0) return false;
+            boolean leftOk = (hit == 0) || !isHexChar(lineUpper.charAt(hit - 1));
+            int end = hit + tokenUpper.length();
+            boolean rightOk = (end == lineUpper.length()) || !isHexChar(lineUpper.charAt(end));
+            if (leftOk && rightOk) return true;
+            idx = hit + 1;
+        }
+        return false;
+    }
+
+    private static boolean isHexChar(final char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f');
     }
 
     // ================================================================ networking
@@ -290,27 +334,112 @@ public final class LicenseGate implements View.OnClickListener {
                 message = "", updatedAt = "";
     }
 
-    /** Fetch a repo file: Contents API first, then raw URL with cache-busting. */
-    static Fetch fetchFile(final String apiUrl, final String rawUrl) {
+    /** Fetch a repo file: Contents API, raw.githubusercontent.com, and live GitHub blob JSON fallback. */
+    static Fetch fetchFile(final String apiUrl, final String rawUrl,
+                           final String blobUrl, final String requireHwid) {
         final Fetch out = new Fetch();
-        if (System.currentTimeMillis() >= apiBlockedUntil) {
-            final HttpResult r = http(apiUrl, true);
+        boolean haveOk = false;
+        String bestText = null;
+        boolean sawMissing = false;
+
+        if (apiUrl != null && System.currentTimeMillis() >= apiBlockedUntil) {
+            final String apiBust = apiUrl + (apiUrl.indexOf('?') >= 0 ? "&" : "?")
+                    + "_cb=" + System.currentTimeMillis();
+            final HttpResult r = http(apiBust, "application/vnd.github+json");
             if (r.code == 403 || r.code == 429) {
                 apiBlockedUntil = System.currentTimeMillis() + API_BLOCK_MS;
             } else if (r.code == 200) {
                 String decoded = decodeContentsApi(r.body);
-                if (decoded != null) { out.status = R_OK; out.text = decoded; return out; }
+                if (decoded != null) {
+                    if (requireHwid == null || matchHwid(decoded, requireHwid)) {
+                        out.status = R_OK;
+                        out.text = decoded;
+                        return out;
+                    }
+                    haveOk = true;
+                    bestText = decoded;
+                }
             } else if (r.code == 404) {
-                out.status = R_MISSING; return out;
+                sawMissing = true;
+                if (requireHwid == null) {
+                    out.status = R_MISSING;
+                    return out;
+                }
             }
         }
+
+        final long now = System.currentTimeMillis();
         final String bust = rawUrl + (rawUrl.indexOf('?') >= 0 ? "&" : "?")
-                + "t=" + System.currentTimeMillis();
-        final HttpResult r2 = http(bust, false);
-        if (r2.code == 200) { out.status = R_OK; out.text = r2.body; return out; }
-        if (r2.code == 404) { out.status = R_MISSING; return out; }
+                + "t=" + now + "&r=" + System.nanoTime();
+        final HttpResult r2 = http(bust, null);
+        if (r2.code == 200 && r2.body != null) {
+            if (requireHwid == null || matchHwid(r2.body, requireHwid)) {
+                out.status = R_OK;
+                out.text = r2.body;
+                return out;
+            }
+            haveOk = true;
+            bestText = r2.body;
+        } else if (r2.code == 404) {
+            sawMissing = true;
+        }
+
+        // If raw/API returned cached pre-approval text or failed, query GitHub's live blob JSON endpoint
+        if (blobUrl != null && (!haveOk || requireHwid != null)) {
+            final String blobBust = blobUrl + (blobUrl.indexOf('?') >= 0 ? "&" : "?")
+                    + "_cb=" + System.currentTimeMillis();
+            final HttpResult r3 = http(blobBust, "application/json");
+            if (r3.code == 200 && r3.body != null) {
+                final String blobText = decodeBlobJson(r3.body);
+                if (blobText != null) {
+                    out.status = R_OK;
+                    out.text = blobText;
+                    return out;
+                }
+            } else if (r3.code == 404) {
+                sawMissing = true;
+            }
+        }
+
+        if (haveOk) {
+            out.status = R_OK;
+            out.text = bestText;
+            return out;
+        }
+        if (sawMissing) {
+            out.status = R_MISSING;
+            return out;
+        }
         out.status = R_ERROR;
         return out;
+    }
+
+    /** Decode the GitHub web blob JSON payload ({"payload":{"blob":{"rawLines":[...]}}}). */
+    private static String decodeBlobJson(final String body) {
+        if (body == null) return null;
+        final String trimmed = body.trim();
+        if (!trimmed.startsWith("{")) return null;
+        try {
+            final JSONObject rootObj = new JSONObject(trimmed);
+            final JSONObject payload = rootObj.optJSONObject("payload");
+            final JSONObject blob = payload != null ? payload.optJSONObject("blob") : null;
+            if (blob == null) return null;
+            final org.json.JSONArray lines = blob.optJSONArray("rawLines");
+            if (lines != null) {
+                final StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < lines.length(); i++) {
+                    if (i > 0) sb.append('\n');
+                    sb.append(lines.optString(i, ""));
+                }
+                return sb.toString();
+            }
+            if (blob.has("rawText") && !blob.isNull("rawText")) {
+                return blob.optString("rawText", "");
+            }
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /** Decode the GitHub Contents API envelope ({"content": "<base64>", "encoding": "base64"}). */
@@ -339,24 +468,25 @@ public final class LicenseGate implements View.OnClickListener {
         }
     }
 
-    private static HttpResult http(final String urlStr, final boolean api) {
+    private static HttpResult http(final String urlStr, final String acceptHeader) {
         final HttpResult r = new HttpResult();
         HttpURLConnection c = null;
         try {
             final URL u = new URL(urlStr);
             c = (HttpURLConnection) u.openConnection();
             c.setRequestMethod("GET");
-            c.setConnectTimeout(9000);
-            c.setReadTimeout(13000);
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(15000);
             c.setInstanceFollowRedirects(true);
             c.setUseCaches(false);
             c.setRequestProperty("User-Agent", "InstagramPro/8.4 (Android)");
-            c.setRequestProperty("Cache-Control", "no-cache");
-            if (api) c.setRequestProperty("Accept", "application/vnd.github+json");
+            c.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");
+            c.setRequestProperty("Pragma", "no-cache");
+            if (acceptHeader != null) c.setRequestProperty("Accept", acceptHeader);
             r.code = c.getResponseCode();
             if (r.code == 200) {
                 final InputStream in = c.getInputStream();
-                r.body = readStream(in, 262144);
+                r.body = readStream(in, 4194304);
                 try { in.close(); } catch (Throwable ignored) {}
             }
         } catch (Throwable t) {
@@ -389,11 +519,12 @@ public final class LicenseGate implements View.OnClickListener {
 
     private static final class CheckTask implements Runnable {
         final boolean withLicense;
-        CheckTask(final boolean b) { withLicense = b; }
+        final boolean forceFresh;
+        CheckTask(final boolean b, final boolean f) { withLicense = b; forceFresh = f; }
         public void run() {
             int upRes;
             UpdateInfo info = null;
-            final Fetch f = fetchFile(API_UPDATE, RAW_UPDATE);
+            final Fetch f = fetchFile(forceFresh ? API_UPDATE : null, RAW_UPDATE, null, null);
             if (f.status == R_OK) {
                 JSONObject o = null;
                 try { o = new JSONObject(f.text); } catch (Throwable ignored) {}
@@ -422,7 +553,7 @@ public final class LicenseGate implements View.OnClickListener {
             Boolean approved = null;
             boolean fetchOk = false;
             if (withLicense) {
-                final Fetch lk = fetchFile(API_USERKEY, RAW_USERKEY);
+                final Fetch lk = fetchFile(API_USERKEY, RAW_USERKEY, BLOB_USERKEY, hwid);
                 if (lk.status == R_OK) {
                     approved = Boolean.valueOf(matchHwid(lk.text, hwid));
                     fetchOk = true;
@@ -430,7 +561,7 @@ public final class LicenseGate implements View.OnClickListener {
                     approved = Boolean.FALSE; // key file removed: nobody is approved
                     fetchOk = true;
                 } else {
-                    approved = Boolean.FALSE; // offline / error: fail closed
+                    approved = Boolean.FALSE; // offline / error
                     fetchOk = false;
                 }
             }
@@ -452,16 +583,19 @@ public final class LicenseGate implements View.OnClickListener {
         }
     }
 
-    private static void runCheck(final boolean withLicense) {
+    private static void runCheck(final boolean withLicense, final boolean forceFresh) {
         if (!attached) return;
         if (activity == null || activity.get() == null) return;
+        if (forceFresh) {
+            apiBlockedUntil = 0L;
+        }
         synchronized (LOCK_OBJ) {
             if (inFlight) return;
             inFlight = true;
         }
-        if (withLicense) licenseState = LS_CHECKING;
+        if (withLicense && !verified) licenseState = LS_CHECKING;
         setChecking(withLicense);
-        final Thread t = new Thread(new CheckTask(withLicense), "MSP-Gate-Check");
+        final Thread t = new Thread(new CheckTask(withLicense, forceFresh), "IGP-Gate-Check");
         t.setDaemon(true);
         t.start();
     }
@@ -491,19 +625,38 @@ public final class LicenseGate implements View.OnClickListener {
             updateActive = false;
             currentUpdate = null;
         }
-        // UP_UNKNOWN: network error -> keep current update state (fail-closed while gated)
+        // UP_UNKNOWN: network error -> keep current update state
 
         if (approved != null) {
             if (approved.booleanValue()) {
+                consecutiveDenials = 0;
+                lastVerifiedAt = System.currentTimeMillis();
+                lastVerifiedHwid = hwid;
                 if (!verified) {
                     verified = true;
                     try {
                         Toast.makeText(a, "Access granted - device approved", Toast.LENGTH_LONG).show();
                     } catch (Throwable ignored) {}
                 }
+            } else if (!fetchOk) {
+                // Transient network / rate-limit error: do NOT kick out an already-verified session
+                if (!verified) {
+                    licenseState = LS_ERROR;
+                }
             } else {
-                verified = false; // strict fail-closed, even mid-session
-                licenseState = fetchOk ? LS_DENIED : LS_ERROR;
+                // Server returned Userkey.txt without this HWID
+                if (verified) {
+                    consecutiveDenials++;
+                    if (consecutiveDenials >= 2) {
+                        verified = false;
+                        lastVerifiedAt = 0L;
+                        lastVerifiedHwid = "";
+                        licenseState = LS_DENIED;
+                    }
+                } else {
+                    verified = false;
+                    licenseState = LS_DENIED;
+                }
             }
         }
         lastCheckAt = System.currentTimeMillis();
@@ -515,8 +668,8 @@ public final class LicenseGate implements View.OnClickListener {
         public void run() {
             if (!attached) return;
             tick++;
-            final boolean full = (tick % LICENSE_EVERY_TICKS == 1); // 1st tick, then every 3rd
-            runCheck(full);
+            final boolean full = (tick % LICENSE_EVERY_TICKS == 0);
+            runCheck(full, false);
             if (main != null && periodic == this) {
                 main.removeCallbacks(this);
                 main.postDelayed(this, TICK_MS);
@@ -605,7 +758,7 @@ public final class LicenseGate implements View.OnClickListener {
         if (v == copyBtn) {
             copyHwid(a);
         } else if (v == verifyBtn || v == checkAgainBtn) {
-            runCheck(true);
+            runCheck(true, true);
         }
     }
 
