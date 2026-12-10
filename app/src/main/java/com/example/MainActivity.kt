@@ -1,0 +1,2515 @@
+package com.example
+
+import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.provider.MediaStore
+import android.text.TextUtils
+import android.util.Base64
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.webkit.WebViewDatabase
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.metashop.igweb.gate.LicenseGate
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.Random
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class MainActivity : ComponentActivity() {
+
+    private val main = Handler(Looper.getMainLooper())
+    private val refresh = Handler(Looper.getMainLooper())
+    private val rnd = Random()
+
+    private val LOGIN_URL = "https://www.instagram.com/accounts/login/"
+
+    private lateinit var rootContainer: LinearLayout
+    private lateinit var webView: WebView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var statusView: TextView
+    private lateinit var desktopButton: Button
+    private lateinit var poolButton: Button
+    private lateinit var copyCookieButton: Button
+    private lateinit var dlButton: Button
+    private var webViewAlive = false
+    private var webViewInsertIdx = 3
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
+
+    private var downloadsCount = 0
+    private var lastSavedName = ""
+
+    private val stateLock = Object()
+    private var state: JSONObject = defaultState()
+    @Volatile
+    private var pendingFp: JSONObject? = null
+    @Volatile
+    private var cachedIpGeo: JSONObject? = null
+    @Volatile
+    private var cachedIpGeoAt: Long = 0L
+    @Volatile
+    private var lastLiveGeoCc: String = ""
+    @Volatile
+    private var lastWebReqStatus: String = ""
+    @Volatile
+    private var lastWebReqAt: Long = 0L
+    private val ipGeoLock = Object()
+    private val assetCache = HashMap<String, String>()
+
+    private val TEMP_DOMAINS = listOf(
+        "mailto.plus",
+        "fexpost.com",
+        "fexbox.org",
+        "fextemp.com",
+        "merepost.com",
+        "any.pink",
+        "rover.info",
+        "mailbox.in.ua"
+    )
+
+    private val OTP_CTX = listOf(
+        Regex("(?:confirmation|verification|security|login|instagram|meta)\\s*code\\s*(?:is|:)?\\s*#?\\s*(\\d{6,8})\\b", RegexOption.IGNORE_CASE),
+        Regex("(?:enter\\s+(?:this|the)\\s+code|use\\s+(?:this|the)\\s+code|confirm\\s+your\\s+email)[^0-9]{0,50}(\\d{6,8})\\b", RegexOption.IGNORE_CASE),
+        Regex("\\b(\\d{6,8})\\s*(?:is your|is the)\\s*(?:instagram|meta|confirmation|verification|security)\\s*code", RegexOption.IGNORE_CASE),
+        Regex("\\bcode\\s*[:\\-]\\s*(\\d{6,8})\\b", RegexOption.IGNORE_CASE)
+    )
+    private val HEX6 = Regex("#[0-9a-f]{6}\\b", RegexOption.IGNORE_CASE)
+    private val STANDALONE6 = Regex("(?:^|[^\\d])(\\d{6})(?:[^\\d]|$)")
+
+    private val refreshLoop: Runnable = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed) {
+                refreshUi()
+                refresh.postDelayed(this, 850L)
+            }
+        }
+    }
+
+    private fun normalizeDevicePool(raw: String?): String {
+        return when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "iphone" -> "iphone"
+            "android" -> "android"
+            else -> "mix"
+        }
+    }
+
+    private fun defaultState(): JSONObject = JSONObject().apply {
+        put("queue", JSONArray())
+        put("password", "")
+        put("running", false)
+        put("autoClearNext", true)
+        put("autoProfilePhoto", true)
+        put("multiLang", false)
+        put("desktopMode", false)
+        put("devicePool", "mix")
+        put("webSenderEnabled", true)
+        put("startedTaskId", "")
+        put("profilePendingTask", "")
+        put("profileSaveClickedTask", "")
+        put("profileSaveClickedAt", 0)
+        put("profileDoneTask", "")
+        put("contactStageTask", "")
+        put("contactEmail", "")
+        put("emailDoneTask", "")
+        put("completedCount", 0)
+        put("skippedCount", 0)
+        put("lastUsername", "")
+        put("lastUsernameVerifiedTask", "")
+        put("statusMsg", "Ready")
+        put("deviceProfile", "")
+        put("customProfiles", JSONArray())
+        put("sheetLines", JSONArray())
+    }
+
+    private fun stateFile(): File = File(filesDir, "meta_shop_pro_v8.json")
+    private fun stateBakFile(): File = File(filesDir, "meta_shop_pro_v8.json.bak")
+    private fun stateTmpFile(): File = File(filesDir, "meta_shop_pro_v8.json.tmp")
+
+    private fun parseStateText(txt: String?): JSONObject? {
+        if (txt.isNullOrBlank()) return null
+        return try {
+            val parsed = JSONObject(txt)
+            val def = defaultState()
+            val keys = def.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (!parsed.has(k)) {
+                    parsed.put(k, def.get(k))
+                }
+            }
+            parsed.put("multiLang", false)
+            parsed.put("devicePool", normalizeDevicePool(parsed.optString("devicePool", "mix")))
+            parsed.put("webSenderEnabled", parsed.optBoolean("webSenderEnabled", true))
+            parsed
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadState() {
+        synchronized(stateLock) {
+            val primary = try {
+                if (stateFile().exists()) parseStateText(stateFile().readText(Charsets.UTF_8)) else null
+            } catch (_: Exception) {
+                null
+            }
+            if (primary != null) {
+                state = primary
+                return
+            }
+            val backup = try {
+                if (stateBakFile().exists()) parseStateText(stateBakFile().readText(Charsets.UTF_8)) else null
+            } catch (_: Exception) {
+                null
+            }
+            if (backup != null) {
+                state = backup
+                return
+            }
+            state = defaultState()
+        }
+    }
+
+    private fun persistState() {
+        try {
+            val snapshot = state.toString()
+            val tmp = stateTmpFile()
+            tmp.writeText(snapshot, Charsets.UTF_8)
+            val dst = stateFile()
+            if (dst.exists()) {
+                try {
+                    dst.copyTo(stateBakFile(), overwrite = true)
+                } catch (_: Exception) {
+                }
+            }
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(snapshot, Charsets.UTF_8)
+                try {
+                    tmp.delete()
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun <T> withState(save: Boolean = true, block: (JSONObject) -> T): T {
+        synchronized(stateLock) {
+            val res = block(state)
+            if (save) persistState()
+            return res
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView)?.apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        fileChooserLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            val cb = filePathCallback ?: return@registerForActivityResult
+            filePathCallback = null
+            val uris = ArrayList<Uri>()
+            val data = result.data
+            if (result.resultCode == RESULT_OK && data != null) {
+                val clip = data.clipData
+                if (clip != null) {
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                    }
+                } else {
+                    data.data?.let { uris.add(it) }
+                }
+            }
+            cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        }
+
+        val backCallback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (LicenseGate.onBack(this@MainActivity)) return
+                if (::webView.isInitialized && webView.canGoBack()) {
+                    webView.goBack()
+                    return
+                }
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, backCallback)
+
+        loadState()
+        val initialFp = ensureInitialFp()
+        buildUi()
+        LicenseGate.attach(this)
+
+        applyFp(initialFp, updateEngineUa = true)
+        setIgSessionCookies(initialFp)
+
+        Thread {
+            val prevLiveCc = lastLiveGeoCc
+            val geo = fetchLiveIpGeo(forceRefresh = true)
+            main.post {
+                if (isFinishing || isDestroyed || !webViewAlive) return@post
+                val (deskOn, pool) = withState(save = false) {
+                    it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+                }
+                genProfileAsync(forceDesktop = deskOn, forcePool = pool, liveGeoOverride = geo) { fresh ->
+                    val chosen = applyIpGeoToProfile(fresh ?: initialFp, geo, prevLiveCc) ?: initialFp
+                    withState(save = true) {
+                        it.put("multiLang", false)
+                        it.put("deviceProfile", chosen)
+                    }
+                    pendingFp = chosen
+                    applyFp(chosen, updateEngineUa = true)
+                    setIgSessionCookies(chosen)
+                    webView.loadUrl(LOGIN_URL, acceptLangHeaders(chosen))
+                }
+            }
+        }.start()
+
+        refresh.postDelayed(refreshLoop, 850L)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        LicenseGate.onResume(this)
+    }
+
+    override fun onDestroy() {
+        refresh.removeCallbacksAndMessages(null)
+        main.removeCallbacksAndMessages(null)
+        LicenseGate.detach()
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        if (::webView.isInitialized) {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.stopLoading()
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun btn(label: String, onClick: (View) -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 12f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#232C38"))
+                setStroke(dp(1), Color.parseColor("#344152"))
+                cornerRadius = dp(6).toFloat()
+            }
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            minimumHeight = dp(38)
+            minHeight = dp(38)
+            minWidth = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(38)
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener(onClick)
+        }
+    }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#101418"))
+        }
+        rootContainer = root
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+                    or WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#101418"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+
+        topBar.addView(btn("Clear") { clearAction(false) })
+        topBar.addView(btn("Login") { clearAction(true) })
+
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        topBar.addView(spacer)
+
+        dlButton = btn("\u2b07 0") { openDownloads() }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = 0
+        }
+        topBar.addView(dlButton)
+
+        root.addView(
+            topBar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        statusView = TextView(this).apply {
+            text = "Starting\u2026"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setBackgroundColor(Color.parseColor("#161D26"))
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+        }
+        root.addView(
+            statusView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+        }
+        root.addView(
+            progressBar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(3)
+            )
+        )
+
+        webView = createFreshWebViewInstance()
+        setupWebView()
+        webViewAlive = true
+        webViewInsertIdx = root.childCount
+        root.addView(webView)
+
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#101418"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+
+        desktopButton = btn("Mobile") { toggleDesktopModeAction() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        bottomBar.addView(desktopButton)
+
+        poolButton = btn("Mix") { toggleDevicePoolAction() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        bottomBar.addView(poolButton)
+
+        copyCookieButton = btn("Copy Cookie") { copyCookieAction() }.apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E3A5F"))
+                setStroke(dp(1), Color.parseColor("#3B82F6"))
+                cornerRadius = dp(6).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1.15f)
+        }
+        bottomBar.addView(copyCookieButton)
+
+        val (initDesk, initPool) = withState(save = false) {
+            it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+        }
+        updateDesktopButtonUi(initDesk)
+        updatePoolButtonUi(initPool)
+
+        root.addView(
+            bottomBar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        setContentView(root)
+        ViewCompat.requestApplyInsets(root)
+    }
+
+    private fun updateDesktopButtonUi(isDesktop: Boolean) {
+        if (!::desktopButton.isInitialized) return
+        val label = if (isDesktop) "Desk: ON" else "Mobile"
+        if (desktopButton.text.toString() != label) {
+            desktopButton.text = label
+        }
+        desktopButton.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (isDesktop) "#0284C7" else "#232C38"))
+            setStroke(dp(1), Color.parseColor(if (isDesktop) "#38BDF8" else "#344152"))
+            cornerRadius = dp(6).toFloat()
+        }
+    }
+
+    private fun updatePoolButtonUi(pool: String) {
+        if (!::poolButton.isInitialized) return
+        val norm = normalizeDevicePool(pool)
+        val (label, bg, stroke) = when (norm) {
+            "iphone" -> Triple("iPhone", "#6D28D9", "#A78BFA")
+            "android" -> Triple("Android", "#15803D", "#4ADE80")
+            else -> Triple("Mix", "#0F766E", "#2DD4BF")
+        }
+        if (poolButton.text.toString() != label) {
+            poolButton.text = label
+        }
+        poolButton.background = GradientDrawable().apply {
+            setColor(Color.parseColor(bg))
+            setStroke(dp(1), Color.parseColor(stroke))
+            cornerRadius = dp(6).toFloat()
+        }
+    }
+
+    private fun createFreshWebViewInstance(): WebView {
+        return WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setBackgroundColor(Color.parseColor("#101418"))
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupWebView() {
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
+            mediaPlaybackRequiresUserGesture = false
+            setGeolocationEnabled(false)
+            textZoom = 100
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
+            allowFileAccess = true
+            allowContentAccess = true
+            @Suppress("DEPRECATION")
+            saveFormData = false
+
+            // anti-CAPTCHA #1 (base.apk): Strip X-Requested-With header completely
+            try {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        webView.addJavascriptInterface(Bridge(), "MSPBridge")
+
+        // anti-CAPTCHA #2: True document_start script injection before any page script executes
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                val fpInject = assetSrc("ext/fp_inject.js")
+                if (fpInject.isNotEmpty()) {
+                    WebViewCompat.addDocumentStartJavaScript(webView, fpInject, setOf("*"))
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            try {
+                setAcceptThirdPartyCookies(webView, true)
+            } catch (_: Exception) {
+            }
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val scheme = request.url.scheme?.lowercase(Locale.ROOT) ?: return false
+                val allowed = setOf("http", "https", "about", "data", "blob", "javascript", "file")
+                return scheme !in allowed
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                progressBar.visibility = View.VISIBLE
+                progressBar.progress = 5
+                if (isIgHost(url)) {
+                    injectEarly(url)
+                }
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String?) {
+                super.onPageCommitVisible(view, url)
+                if (isIgHost(url)) {
+                    injectEarly(url)
+                }
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                progressBar.visibility = View.GONE
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (_: Exception) {
+                }
+                val targetUrl = url ?: view.url
+                if (isIgHost(targetUrl)) {
+                    injectEarly(targetUrl)
+                    injectIdle()
+                }
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                progressBar.progress = newProgress
+                progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+                if (isIgHost(view.url)) {
+                    if (newProgress in 10 until 100) {
+                        injectEarly(view.url)
+                    }
+                    if (newProgress >= 100) {
+                        injectIdle()
+                    }
+                }
+            }
+
+            override fun onCreateWindow(
+                view: WebView,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                // Keep all target="_blank" / window.open navigation inside this fresh internal WebView (never Chrome)
+                val hit = view.hitTestResult
+                val hitUrl = hit.extra
+                val langHeaders = acceptLangHeaders(withState(save = false) { it.optJSONObject("deviceProfile") })
+                if (!hitUrl.isNullOrBlank() && (hitUrl.startsWith("http://") || hitUrl.startsWith("https://"))) {
+                    webView.loadUrl(hitUrl, langHeaders)
+                    return false
+                }
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val popupBridge = WebView(this@MainActivity).apply {
+                    settings.javaScriptEnabled = true
+                    settings.userAgentString = this@MainActivity.webView.settings.userAgentString
+                    try {
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                            WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                        }
+                    } catch (_: Exception) {
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(popup: WebView, request: WebResourceRequest): Boolean {
+                            val target = request.url.toString()
+                            val sch = request.url.scheme?.lowercase(Locale.ROOT)
+                            if (sch == "http" || sch == "https") {
+                                this@MainActivity.webView.loadUrl(target, langHeaders)
+                            }
+                            popup.destroy()
+                            return true
+                        }
+
+                        override fun onPageStarted(popup: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                            if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
+                                popup.stopLoading()
+                                this@MainActivity.webView.loadUrl(url, langHeaders)
+                                popup.destroy()
+                            }
+                        }
+                    }
+                }
+                main.postDelayed({
+                    try {
+                        popupBridge.destroy()
+                    } catch (_: Exception) {
+                    }
+                }, 10000L)
+                transport.webView = popupBridge
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onShowFileChooser(
+                wv: WebView,
+                fc: ValueCallback<Array<Uri>>,
+                params: FileChooserParams
+            ): Boolean {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = fc
+                return try {
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    val chooser = Intent.createChooser(
+                        intent,
+                        "\u09aa\u09cd\u09b0\u09cb\u09ab\u09be\u0987\u09b2 \u09ab\u099f\u09cb \u09ac\u09be\u099b\u09c1\u09a8"
+                    )
+                    fileChooserLauncher.launch(chooser)
+                    true
+                } catch (_: Exception) {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                    toast("\u09ab\u09be\u0987\u09b2 \u09aa\u09bf\u0995\u09be\u09b0 \u0996\u09cb\u09b2\u09be \u09af\u09be\u09df\u09a8\u09bf")
+                    false
+                }
+            }
+        }
+
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            handleDownload(url, mimeType ?: "application/octet-stream", contentDisposition ?: "")
+        }
+    }
+
+    private fun assetBytes(path: String): ByteArray? {
+        LicenseGate.getAssetBytes(path)?.let { return it }
+        return try {
+            assets.open(path).use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun assetSrc(path: String): String {
+        synchronized(assetCache) {
+            assetCache[path]?.let { return it }
+        }
+        val text = LicenseGate.getAsset(path) ?: try {
+            assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Exception) {
+            ""
+        }
+        if (text.isNotEmpty()) {
+            synchronized(assetCache) {
+                assetCache[path] = text
+            }
+        }
+        return text
+    }
+
+    private fun isIgHost(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return try {
+            val host = Uri.parse(url).host?.lowercase(Locale.ROOT) ?: return false
+            host == "instagram.com" || host.endsWith(".instagram.com")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun injectEarly(hintUrl: String? = null) {
+        main.post {
+            try {
+                if (isFinishing || isDestroyed || !::webView.isInitialized) return@post
+                val currentUrl = webView.url
+                val targetUrl = if (!currentUrl.isNullOrBlank() && currentUrl != "about:blank") currentUrl else hintUrl
+                if (!isIgHost(targetUrl)) return@post
+                val fp = withState(save = false) { it.optJSONObject("deviceProfile") }
+                val fpLiteral = fp?.toString() ?: "null"
+                val fpInject = assetSrc("ext/fp_inject.js")
+                if (fpInject.isEmpty()) return@post
+                val js = "(function(){if(window.__mspEarly)return;window.__mspEarly=1;try{var __p=" +
+                    fpLiteral +
+                    ";if(__p&&__p.ua)sessionStorage.setItem('__msp_active_fp',JSON.stringify(__p));}catch(e){}\n" +
+                    fpInject +
+                    "})()"
+                webView.evaluateJavascript(js, null)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun injectIdle() {
+        main.post {
+            try {
+                if (isFinishing || isDestroyed || !::webView.isInitialized) return@post
+                val currentUrl = webView.url
+                if (!isIgHost(currentUrl) || currentUrl == "about:blank") return@post
+                val shim = assetSrc("ext/chrome_shim.js")
+                val fpData = assetSrc("ext/fp_data.js")
+                val fpBridge = assetSrc("ext/fp_bridge.js")
+                val content = assetSrc("ext/content.js")
+                if (shim.isEmpty() || content.isEmpty()) return@post
+                val js = "(function(){if(window.__mspIdle)return;window.__mspIdle=1;\n" +
+                    shim + "\n" + fpData + "\n" + fpBridge + "\n" + content + "})()"
+                webView.evaluateJavascript(js, null)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun buildFallbackFp(desktopMode: Boolean, devicePool: String = "mix"): JSONObject {
+        val normPool = normalizeDevicePool(devicePool)
+        val webDeviceId = UUID.randomUUID().toString().uppercase(Locale.ROOT)
+        val deviceGuid = UUID.randomUUID().toString().lowercase(Locale.ROOT)
+        val webSessionId = UUID.randomUUID().toString().replace("-", "").take(6).lowercase(Locale.ROOT)
+        val senderOn = withState(save = false) { it.optBoolean("webSenderEnabled", true) }
+        return if (desktopMode) {
+            JSONObject().apply {
+                put("id", "fp_desk_" + System.currentTimeMillis().toString(36))
+                put("webDeviceId", webDeviceId)
+                put("deviceGuid", deviceGuid)
+                put("webSessionId", webSessionId)
+                put("webAppId", "936619743392459")
+                put("connectionType", "WIFI")
+                put("webSenderEnabled", senderOn)
+                put("devicePool", normPool)
+                put("isDesktop", true)
+                put("desktopMode", true)
+                put("osFamily", "Windows")
+                put("brand", "Windows")
+                put("rawModel", "Win32")
+                put("model", "Windows 11")
+                put("androidVer", 15)
+                put("platform", "Win32")
+                put("chPlatform", "Windows")
+                put("chPlatformVer", "15.0.0")
+                put("vendor", "Google Inc.")
+                put("hasUaData", true)
+                put("arch", "x86")
+                put("bitness", "64")
+                put("chromeMajor", 145)
+                put("chromeVersion", "145.0.0.0")
+                put("browserBrand", "Google Chrome")
+                put("browserMajor", "145")
+                put("dpr", 1)
+                put("locale", "en-US")
+                put("igLang", "en")
+                put("countryCode", "US")
+                put("tz", "America/New_York")
+                put("tzOff", 300)
+                put("lat", 40.7128)
+                put("lon", -74.0060)
+                put("geoAccuracy", 10.0)
+                put("city", "New York, USA")
+                put("screenW", 1920)
+                put("screenH", 1080)
+                put("cores", 8)
+                put("memory", 8)
+                put("maxTouchPoints", 0)
+                put("gpuVendor", "Google Inc. (NVIDIA)")
+                put("gpuRenderer", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)")
+                put("canvasDelta", 1)
+                put("audioDelta", 0.000002)
+                put(
+                    "ua",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+                )
+            }
+        } else if (normPool == "iphone") {
+            JSONObject().apply {
+                put("id", "fp_ios_" + System.currentTimeMillis().toString(36))
+                put("webDeviceId", webDeviceId)
+                put("deviceGuid", deviceGuid)
+                put("webSessionId", webSessionId)
+                put("webAppId", "936619743392459")
+                put("connectionType", "WIFI")
+                put("webSenderEnabled", senderOn)
+                put("devicePool", "iphone")
+                put("isDesktop", false)
+                put("desktopMode", false)
+                put("osFamily", "iOS")
+                put("brand", "Apple")
+                put("rawModel", "iPhone 15 Pro")
+                put("model", "iPhone")
+                put("androidVer", 0)
+                put("platform", "iPhone")
+                put("chPlatform", "iOS")
+                put("chPlatformVer", "18.3")
+                put("vendor", "Apple Computer, Inc.")
+                put("hasUaData", false)
+                put("arch", "")
+                put("bitness", 64)
+                put("chromeMajor", 0)
+                put("chromeVersion", "18.3")
+                put("browserBrand", "Safari")
+                put("browserMajor", "18")
+                put("dpr", 3)
+                put("locale", "en-US")
+                put("igLang", "en")
+                put("countryCode", "US")
+                put("tz", "America/New_York")
+                put("tzOff", 300)
+                put("lat", 40.7128)
+                put("lon", -74.0060)
+                put("geoAccuracy", 10.0)
+                put("city", "New York, USA")
+                put("screenW", 393)
+                put("screenH", 852)
+                put("cores", 6)
+                put("memory", 6)
+                put("maxTouchPoints", 5)
+                put("gpuVendor", "Apple Inc.")
+                put("gpuRenderer", "Apple GPU")
+                put("canvasDelta", 1)
+                put("audioDelta", 0.000002)
+                put(
+                    "ua",
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+                )
+            }
+        } else {
+            JSONObject().apply {
+                put("id", "fp_mob_" + System.currentTimeMillis().toString(36))
+                put("webDeviceId", webDeviceId)
+                put("deviceGuid", deviceGuid)
+                put("webSessionId", webSessionId)
+                put("webAppId", "936619743392459")
+                put("connectionType", "WIFI")
+                put("webSenderEnabled", senderOn)
+                put("devicePool", normPool)
+                put("isDesktop", false)
+                put("desktopMode", false)
+                put("osFamily", "Android")
+                put("brand", "Samsung")
+                put("rawModel", "SM-A556E")
+                put("model", "SM-A556E")
+                put("androidVer", 14)
+                put("platform", "Linux armv8l")
+                put("chPlatform", "Android")
+                put("chPlatformVer", "14.0.0")
+                put("vendor", "Google Inc.")
+                put("hasUaData", true)
+                put("arch", "arm")
+                put("bitness", "64")
+                put("chromeMajor", 145)
+                put("chromeVersion", "145.0.7632.159")
+                put("browserBrand", "Google Chrome")
+                put("browserMajor", "145")
+                put("build", "UP1A.231005.007")
+                put("dpr", 2.625)
+                put("locale", "en-US")
+                put("igLang", "en")
+                put("countryCode", "US")
+                put("tz", "America/New_York")
+                put("tzOff", 300)
+                put("lat", 40.7128)
+                put("lon", -74.0060)
+                put("geoAccuracy", 10.0)
+                put("city", "New York, USA")
+                put("screenW", 384)
+                put("screenH", 854)
+                put("cores", 8)
+                put("memory", 8)
+                put("maxTouchPoints", 5)
+                put("gpuVendor", "ARM")
+                put("gpuRenderer", "Mali-G68 MP5")
+                put("canvasDelta", 1)
+                put("audioDelta", 0.000002)
+                put(
+                    "ua",
+                    "Mozilla/5.0 (Linux; Android 14; SM-A556E Build/UP1A.231005.007) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.7632.159 Mobile Safari/537.36"
+                )
+            }
+        }
+    }
+
+    private fun ensureInitialFp(): JSONObject {
+        val (deskOn, pool) = withState(save = false) {
+            it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+        }
+        val existing = withState(save = false) { it.optJSONObject("deviceProfile") }
+        val poolOk = existing != null && (
+            deskOn ||
+                pool == "mix" ||
+                (pool == "iphone" && existing.optString("osFamily").equals("iOS", ignoreCase = true)) ||
+                (pool == "android" && !existing.optString("osFamily").equals("iOS", ignoreCase = true))
+            )
+        if (existing != null &&
+            poolOk &&
+            existing.optString("ua").isNotBlank() &&
+            existing.optString("webDeviceId").isNotBlank() &&
+            existing.optBoolean("isDesktop", false) == deskOn &&
+            existing.optString("igLang", "en").equals("en", ignoreCase = true)
+        ) {
+            return existing
+        }
+        val fallback = buildFallbackFp(deskOn, pool)
+        withState(save = true) {
+            it.put("multiLang", false)
+            it.put("devicePool", pool)
+            it.put("deviceProfile", fallback)
+        }
+        return fallback
+    }
+
+    private fun acceptLangHeaders(profile: JSONObject?): Map<String, String> {
+        val rawLoc = profile?.optString("locale")?.trim().orEmpty()
+        val loc = if (rawLoc.startsWith("en", ignoreCase = true)) rawLoc else "en-US"
+        val headerVal = if (loc.equals("en-US", ignoreCase = true)) {
+            "en-US,en;q=0.9"
+        } else {
+            "$loc,en-US;q=0.9,en;q=0.8"
+        }
+        return mapOf("Accept-Language" to headerVal)
+    }
+
+    private fun setIgSessionCookies(profile: JSONObject?) {
+        try {
+            val cm = CookieManager.getInstance()
+            val did = profile?.optString("webDeviceId")?.trim().orEmpty()
+            val hosts = listOf(
+                "https://www.instagram.com/",
+                "https://accountscenter.instagram.com/"
+            )
+            for (h in hosts) {
+                cm.setCookie(h, "ig_lang=en; Domain=.instagram.com; Path=/; Secure")
+                if (did.isNotBlank()) {
+                    cm.setCookie(h, "ig_did=$did; Domain=.instagram.com; Path=/; Secure")
+                }
+            }
+            cm.flush()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyPendingFp(): JSONObject? {
+        val p = pendingFp ?: run {
+            val saved = withState(save = false) { it.optJSONObject("deviceProfile") }
+            if (saved != null) {
+                applyFp(saved, updateEngineUa = true)
+                setIgSessionCookies(saved)
+            }
+            return saved
+        }
+        pendingFp = null
+        applyFp(p, updateEngineUa = true)
+        setIgSessionCookies(p)
+        return p
+    }
+
+    private fun destroyOnlyWebViewOnUi() {
+        if (isFinishing || isDestroyed || !::rootContainer.isInitialized) return
+        if (!webViewAlive || !::webView.isInitialized) return
+        webViewAlive = false
+        try {
+            val idx = rootContainer.indexOfChild(webView)
+            if (idx >= 0) webViewInsertIdx = idx
+            webView.stopLoading()
+            webView.removeJavascriptInterface("MSPBridge")
+            webView.clearHistory()
+            webView.clearCache(true)
+            @Suppress("DEPRECATION")
+            webView.clearFormData()
+            webView.clearSslPreferences()
+            webView.removeAllViews()
+            rootContainer.removeView(webView)
+            webView.destroy()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun recreateWebViewOnUi() {
+        if (isFinishing || isDestroyed || !::rootContainer.isInitialized) return
+        if (webViewAlive) destroyOnlyWebViewOnUi()
+        val freshWv = createFreshWebViewInstance()
+        webView = freshWv
+        setupWebView()
+        webViewAlive = true
+        rootContainer.addView(freshWv, webViewInsertIdx.coerceIn(0, rootContainer.childCount))
+    }
+
+    private fun tzOffsetMinutesForId(tzId: String?): Int? {
+        if (tzId.isNullOrBlank()) return null
+        return try {
+            val tz = java.util.TimeZone.getTimeZone(tzId)
+            if (tz.id == "GMT" && !tzId.equals("GMT", ignoreCase = true) && !tzId.equals("UTC", ignoreCase = true)) {
+                null
+            } else {
+                -(tz.getOffset(System.currentTimeMillis()) / 60000)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun defaultTzForCountry(cc: String): String? = when (cc.uppercase(Locale.ROOT)) {
+        "BD" -> "Asia/Dhaka"
+        "IN" -> "Asia/Kolkata"
+        "PK" -> "Asia/Karachi"
+        "US" -> "America/New_York"
+        "GB" -> "Europe/London"
+        "CA" -> "America/Toronto"
+        "AU" -> "Australia/Sydney"
+        "DE" -> "Europe/Berlin"
+        "FR" -> "Europe/Paris"
+        "ES" -> "Europe/Madrid"
+        "MX" -> "America/Mexico_City"
+        "BR" -> "America/Sao_Paulo"
+        "PT" -> "Europe/Lisbon"
+        "IT" -> "Europe/Rome"
+        "ID" -> "Asia/Jakarta"
+        "TR" -> "Europe/Istanbul"
+        "VN" -> "Asia/Ho_Chi_Minh"
+        "PL" -> "Europe/Warsaw"
+        "NL" -> "Europe/Amsterdam"
+        "MY" -> "Asia/Kuala_Lumpur"
+        "PH" -> "Asia/Manila"
+        "RO" -> "Europe/Bucharest"
+        "CZ" -> "Europe/Prague"
+        "HU" -> "Europe/Budapest"
+        "SE" -> "Europe/Stockholm"
+        "SA" -> "Asia/Riyadh"
+        "AE" -> "Asia/Dubai"
+        "RU" -> "Europe/Moscow"
+        "TH" -> "Asia/Bangkok"
+        "JP" -> "Asia/Tokyo"
+        "KR" -> "Asia/Seoul"
+        "SG" -> "Asia/Singapore"
+        else -> null
+    }
+
+    private fun fetchJsonUrl(urlStr: String, timeoutMs: Int = 2000): JSONObject? {
+        return try {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Cache-Control", "no-cache")
+            }
+            if (conn.responseCode in 200..299) {
+                val txt = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                JSONObject(txt)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchLiveIpGeo(forceRefresh: Boolean = false): JSONObject? {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && cachedIpGeo != null && now - cachedIpGeoAt < 12000L) {
+            return cachedIpGeo
+        }
+        synchronized(ipGeoLock) {
+            val now2 = System.currentTimeMillis()
+            if (!forceRefresh && cachedIpGeo != null && now2 - cachedIpGeoAt < 12000L) {
+                return cachedIpGeo
+            }
+            var ip = ""
+            var cc = ""
+            var tz = ""
+            var tzOff: Int? = null
+            var city = ""
+
+            // 1. Primary rich geo: https://ipwho.is/
+            val who = fetchJsonUrl("https://ipwho.is/", 2000)
+            if (who != null && who.optBoolean("success", true)) {
+                ip = who.optString("ip", "").trim()
+                cc = who.optString("country_code", "").trim().uppercase(Locale.ROOT)
+                city = who.optString("city", "").trim()
+                val tzObj = who.optJSONObject("timezone")
+                if (tzObj != null) {
+                    tz = tzObj.optString("id", "").trim()
+                    if (tzObj.has("offset")) {
+                        tzOff = -(tzObj.optInt("offset", 0) / 60)
+                    }
+                }
+            }
+
+            // 2. Additional geo fallback: https://ipinfo.io/json
+            if (ip.isBlank() || cc.isBlank() || tz.isBlank()) {
+                val info = fetchJsonUrl("https://ipinfo.io/json", 1800)
+                if (info != null) {
+                    if (ip.isBlank()) ip = info.optString("ip", "").trim()
+                    if (cc.isBlank()) cc = info.optString("country", "").trim().uppercase(Locale.ROOT)
+                    if (tz.isBlank()) tz = info.optString("timezone", "").trim()
+                    if (city.isBlank()) city = info.optString("city", "").trim()
+                }
+            }
+
+            // 3. Country fallback: https://api.country.is/
+            if (ip.isBlank() || cc.isBlank()) {
+                val cty = fetchJsonUrl("https://api.country.is/", 1600)
+                if (cty != null) {
+                    if (ip.isBlank()) ip = cty.optString("ip", "").trim()
+                    if (cc.isBlank()) cc = cty.optString("country", "").trim().uppercase(Locale.ROOT)
+                }
+            }
+
+            // 4. Public IP fallback: https://api.ipify.org?format=json
+            if (ip.isBlank()) {
+                val ipify = fetchJsonUrl("https://api.ipify.org?format=json", 1500)
+                if (ipify != null) {
+                    ip = ipify.optString("ip", "").trim()
+                }
+            }
+
+            if (tz.isBlank() && cc.isNotBlank()) {
+                tz = defaultTzForCountry(cc) ?: ""
+            }
+            if (tzOff == null && tz.isNotBlank()) {
+                tzOff = tzOffsetMinutesForId(tz)
+            }
+
+            if (ip.isBlank() && cc.isBlank() && tz.isBlank()) {
+                return cachedIpGeo
+            }
+
+            val geo = JSONObject().apply {
+                if (ip.isNotBlank()) put("ip", ip)
+                if (cc.isNotBlank()) put("countryCode", cc)
+                if (tz.isNotBlank()) put("timezone", tz)
+                if (tzOff != null) put("tzOff", tzOff)
+                if (city.isNotBlank()) put("city", city)
+            }
+            cachedIpGeo = geo
+            cachedIpGeoAt = System.currentTimeMillis()
+            return geo
+        }
+    }
+
+    private fun applyIpGeoToProfile(fp: JSONObject?, geo: JSONObject?, prevLiveCc: String = ""): JSONObject? {
+        if (fp == null) return null
+        if (geo == null) return fp
+        return try {
+            val copy = JSONObject(fp.toString())
+            val ip = geo.optString("ip", "").trim()
+            val liveCc = geo.optString("countryCode", "").trim().uppercase(Locale.ROOT)
+            val liveTz = geo.optString("timezone", "").trim()
+            if (ip.isNotBlank()) copy.put("ip", ip)
+            val liveChanged = liveCc.isNotBlank() &&
+                prevLiveCc.isNotBlank() &&
+                !liveCc.equals(prevLiveCc, ignoreCase = true)
+            if (liveCc.isNotBlank()) {
+                lastLiveGeoCc = liveCc
+            }
+            val curCc = copy.optString("countryCode", "").trim()
+            if (curCc.isBlank() || liveChanged) {
+                if (liveCc.isNotBlank()) copy.put("countryCode", liveCc)
+                if (liveTz.isNotBlank()) {
+                    copy.put("timezone", liveTz)
+                    copy.put("tz", liveTz)
+                    val off = if (geo.has("tzOff")) geo.optInt("tzOff") else (tzOffsetMinutesForId(liveTz) ?: copy.optInt("tzOff", 0))
+                    copy.put("tzOff", off)
+                }
+            }
+            copy
+        } catch (_: Exception) {
+            fp
+        }
+    }
+
+    private fun wipeStorageAndCookiesAsync(destroyFirst: Boolean = true, then: () -> Unit) {
+        runOnUi {
+            if (destroyFirst) {
+                destroyOnlyWebViewOnUi()
+            } else if (webViewAlive && ::webView.isInitialized) {
+                try {
+                    webView.stopLoading()
+                    webView.clearCache(true)
+                    webView.clearHistory()
+                    @Suppress("DEPRECATION")
+                    webView.clearFormData()
+                    webView.clearSslPreferences()
+                } catch (_: Exception) {
+                }
+            }
+            Thread {
+                try {
+                    try {
+                        cacheDir?.listFiles()?.forEach { f ->
+                            if (f.name.contains("webview", ignoreCase = true) ||
+                                f.name.contains("cache", ignoreCase = true) ||
+                                f.name.contains("http", ignoreCase = true)
+                            ) {
+                                f.deleteRecursively()
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        codeCacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        val webDir = File(applicationInfo.dataDir, "app_webview")
+                        val subTargets = listOf(
+                            "Service Worker",
+                            "GPUCache",
+                            "Cache",
+                            "Code Cache",
+                            "Session Storage",
+                            "Local Storage",
+                            "IndexedDB",
+                            "Shared Dictionary",
+                            "WebStorage",
+                            "blob_storage",
+                            "Cookies",
+                            "Cookies-journal"
+                        )
+                        listOf(webDir, File(webDir, "Default")).forEach { baseDir ->
+                            subTargets.forEach { sub ->
+                                try {
+                                    val target = File(baseDir, sub)
+                                    if (target.exists()) target.deleteRecursively()
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                } catch (_: Exception) {
+                }
+                main.post {
+                    try {
+                        if (isFinishing || isDestroyed) return@post
+                        try {
+                            WebStorage.getInstance().deleteAllData()
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            @Suppress("DEPRECATION")
+                            WebViewDatabase.getInstance(this).apply {
+                                clearFormData()
+                                clearHttpAuthUsernamePassword()
+                            }
+                        } catch (_: Exception) {
+                        }
+                        val cm = CookieManager.getInstance()
+                        cm.removeAllCookies {
+                            cm.removeSessionCookies {
+                                try {
+                                    cm.flush()
+                                } catch (_: Exception) {
+                                }
+                                main.post {
+                                    if (!isFinishing && !isDestroyed) then()
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        main.post {
+                            if (!isFinishing && !isDestroyed) then()
+                        }
+                    }
+                }
+            }.start()
+        }
+    }
+
+    private fun navigateFresh(url: String, recreateInstance: Boolean = true, navigate: Boolean = true) {
+        main.post {
+            try {
+                if (isFinishing || isDestroyed) return@post
+                if (recreateInstance || !webViewAlive) {
+                    recreateWebViewOnUi()
+                } else if (::webView.isInitialized) {
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                }
+                val activeFp = applyPendingFp()
+                if (navigate) {
+                    main.postDelayed({
+                        try {
+                            if (!isFinishing && !isDestroyed && webViewAlive && ::webView.isInitialized) {
+                                setIgSessionCookies(activeFp)
+                                webView.loadUrl(url, acceptLangHeaders(activeFp))
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }, 180L)
+                } else if (webViewAlive && ::webView.isInitialized) {
+                    webView.loadUrl("about:blank")
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun rotateAndReloadFresh(
+        forceDesktop: Boolean? = null,
+        forcePool: String? = null,
+        navigate: Boolean = true,
+        redirectUrl: String = LOGIN_URL
+    ) {
+        val (curDesk, curPool) = withState(save = false) {
+            it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+        }
+        val useDesktop = forceDesktop ?: curDesk
+        val usePool = normalizeDevicePool(forcePool ?: curPool)
+        Thread {
+            val prevLive = lastLiveGeoCc
+            val geo = fetchLiveIpGeo(forceRefresh = true)
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                genProfileAsync(forceDesktop = useDesktop, forcePool = usePool, liveGeoOverride = geo) { profile ->
+                    val finalProfile = applyIpGeoToProfile(
+                        profile ?: buildFallbackFp(useDesktop, usePool),
+                        geo,
+                        prevLive
+                    )
+                    if (finalProfile != null) {
+                        withState(save = true) { st ->
+                            st.put("multiLang", false)
+                            st.put("desktopMode", useDesktop)
+                            st.put("devicePool", usePool)
+                            st.put("deviceProfile", finalProfile)
+                        }
+                        pendingFp = finalProfile
+                    }
+                    wipeStorageAndCookiesAsync(destroyFirst = true) {
+                        navigateFresh(redirectUrl, recreateInstance = true, navigate = navigate)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun toggleDesktopModeAction() {
+        val (nextDesktop, curPool) = withState(save = true) { st ->
+            val next = !st.optBoolean("desktopMode", false)
+            val pool = normalizeDevicePool(st.optString("devicePool", "mix"))
+            st.put("desktopMode", next)
+            st.put("multiLang", false)
+            st.put(
+                "statusMsg",
+                if (next) "Desktop Mode: ON (Loading fresh desktop...)" else "Desktop Mode: OFF (Loading fresh mobile...)"
+            )
+            next to pool
+        }
+        updateDesktopButtonUi(nextDesktop)
+        toast(if (nextDesktop) "Desktop Mode: ON — নতুন সেশন খুলছে…" else "Desktop Mode: OFF — মোবাইল সেশন খুলছে…")
+        rotateAndReloadFresh(forceDesktop = nextDesktop, forcePool = curPool, navigate = true, redirectUrl = LOGIN_URL)
+    }
+
+    private fun toggleDevicePoolAction() {
+        val nextPool = withState(save = true) { st ->
+            val cur = normalizeDevicePool(st.optString("devicePool", "mix"))
+            val next = when (cur) {
+                "mix" -> "iphone"
+                "iphone" -> "android"
+                else -> "mix"
+            }
+            st.put("devicePool", next)
+            st.put("desktopMode", false)
+            st.put("multiLang", false)
+            st.put(
+                "statusMsg",
+                when (next) {
+                    "iphone" -> "Device Pool: iPhone Only (Rotating...)"
+                    "android" -> "Device Pool: Android Only (Rotating...)"
+                    else -> "Device Pool: Mix (iPhone + Android)"
+                }
+            )
+            next
+        }
+        updateDesktopButtonUi(false)
+        updatePoolButtonUi(nextPool)
+        toast(
+            when (nextPool) {
+                "iphone" -> "iPhone Only মোড — নতুন iOS ডিভাইস খুলছে…"
+                "android" -> "Android Only মোড — নতুন Android ডিভাইস খুলছে…"
+                else -> "Mix মোড (iPhone + Android) — নতুন ডিভাইস খুলছে…"
+            }
+        )
+        rotateAndReloadFresh(forceDesktop = false, forcePool = nextPool, navigate = true, redirectUrl = LOGIN_URL)
+    }
+
+    private fun clearAction(openLogin: Boolean) {
+        toast(
+            if (openLogin) {
+                "\u09b8\u09c7\u09b6\u09a8 \u0995\u09cd\u09b2\u09bf\u09df\u09be\u09b0 \u0995\u09b0\u09c7 \u09b2\u0997\u0987\u09a8 \u0996\u09c1\u09b2\u099b\u09c7\u2026"
+            } else {
+                "\u09a8\u09a4\u09c1\u09a8 WebView + \u0995\u09c1\u0995\u09bf + \u09b8\u09c7\u09b6\u09a8 + IP/FP \u09b0\u09cb\u099f\u09c7\u099f \u09b9\u099a\u09cd\u099b\u09c7\u2026"
+            }
+        )
+        rotateAndReloadFresh(forceDesktop = null, navigate = true, redirectUrl = LOGIN_URL)
+    }
+
+    private fun openDownloads() {
+        if (lastSavedName.isNotBlank()) {
+            toast("\u09b6\u09c7\u09b7 \u09b8\u09c7\u09ad: $lastSavedName")
+        }
+        try {
+            startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+        } catch (_: Exception) {
+            toast("Downloads \u09ab\u09cb\u09b2\u09cd\u09a1\u09be\u09b0 \u0996\u09cb\u09b2\u09be \u0997\u09c7\u09b2 \u09a8\u09be")
+        }
+    }
+
+    private fun copyCookieAction() {
+        val cookies = fullCookieString()
+        if (cookies.isBlank()) {
+            toast("\u0995\u09cb\u09a8\u09cb IG \u0995\u09c1\u0995\u09bf \u09aa\u09be\u0993\u09df\u09be \u09af\u09be\u09df\u09a8\u09bf")
+            return
+        }
+        try {
+            val cb = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("Instagram Cookie", cookies))
+            val count = cookies.split("; ").count { it.isNotBlank() }
+            val hasSession = cookies.contains("sessionid=")
+            toast(
+                if (hasSession) {
+                    "IG Cookie \u0995\u09aa\u09bf \u09b9\u09df\u09c7\u099b\u09c7! ($count \u099f\u09bf \u0995\u09c1\u0995\u09bf)"
+                } else {
+                    "IG Cookie \u0995\u09aa\u09bf \u09b9\u09df\u09c7\u099b\u09c7 ($count \u099f\u09bf \u00b7 \u09b2\u0997\u0987\u09a8 \u099b\u09be\u09dc\u09be)"
+                }
+            )
+            if (::copyCookieButton.isInitialized) {
+                copyCookieButton.text = "Copied!"
+                main.postDelayed({
+                    if (!isFinishing && !isDestroyed && ::copyCookieButton.isInitialized) {
+                        copyCookieButton.text = "Copy Cookie"
+                    }
+                }, 1500L)
+            }
+        } catch (_: Exception) {
+            toast("Cookie \u0995\u09aa\u09bf \u0995\u09b0\u09be \u09af\u09be\u09df\u09a8\u09bf")
+        }
+    }
+
+    private fun handleDownload(url: String, mimeType: String, contentDisposition: String) {
+        if (url.startsWith("blob:")) {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val lowerMime = mimeType.lowercase(Locale.ROOT)
+            val ext = when {
+                lowerMime.contains("xlsx") || lowerMime.contains("spreadsheet") -> "xlsx"
+                lowerMime.contains("pdf") -> "pdf"
+                lowerMime.contains("csv") -> "csv"
+                else -> "xlsx"
+            }
+            val fileName = "instagram_pro_$stamp.$ext"
+            val effectiveMime = if (mimeType.isBlank() || mimeType == "application/octet-stream") {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            } else {
+                mimeType
+            }
+            val script = "(function(){try{fetch(" + jsQuote(url) +
+                ").then(function(r){return r.blob()}).then(function(b){var fr=new FileReader();" +
+                "fr.onload=function(){try{var parts=String(fr.result).split(',');window.MSPBridge.saveBlobBase64(" +
+                jsQuote(fileName) + "," + jsQuote(effectiveMime) +
+                ",parts[1]||'');}catch(e){}};fr.readAsDataURL(b);}).catch(function(){});}catch(e){}})()"
+            runOnUi { webView.evaluateJavascript(script, null) }
+            return
+        }
+
+        if (url.startsWith("http")) {
+            try {
+                val fileName = guessFileName(contentDisposition, mimeType)
+                val req = DownloadManager.Request(Uri.parse(url))
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                try {
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                } catch (_: Exception) {
+                    req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, fileName)
+                }
+                val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(req)
+                toast("\u09a1\u09be\u0989\u09a8\u09b2\u09cb\u09a1 \u09b6\u09c1\u09b0\u09c1: $fileName")
+            } catch (_: Exception) {
+                toast("\u09a1\u09be\u0989\u09a8\u09b2\u09cb\u09a1 \u09b6\u09c1\u09b0\u09c1 \u0995\u09b0\u09be \u0997\u09c7\u09b2 \u09a8\u09be")
+            }
+        }
+    }
+
+    private fun guessFileName(contentDisposition: String, mimeType: String): String {
+        val m = Regex("filename\\*?=\"?([^\";]+)\"?").find(contentDisposition)
+        val raw = m?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val base = raw.ifBlank { "instagram_pro_${System.currentTimeMillis()}" }
+        if (base.contains('.')) return base
+        val lower = mimeType.lowercase(Locale.ROOT)
+        val ext = when {
+            lower.contains("xlsx") || lower.contains("spreadsheet") -> ".xlsx"
+            lower.contains("pdf") -> ".pdf"
+            lower.contains("jpeg") -> ".jpg"
+            lower.contains("png") -> ".png"
+            lower.isBlank() -> ".xlsx"
+            else -> ".bin"
+        }
+        return base + ext
+    }
+
+    private fun applyFp(fp: JSONObject?, updateEngineUa: Boolean = true) {
+        val ua = fp?.optString("ua")?.takeIf { it.isNotBlank() } ?: return
+        val isDesk = fp.optBoolean("isDesktop", false) || fp.optBoolean("desktopMode", false)
+        val osFamily = fp.optString("osFamily", if (isDesk) "Windows" else "Android")
+        val isIos = osFamily.equals("iOS", ignoreCase = true)
+        val chPlatform = fp.optString("chPlatform", if (isDesk) "Windows" else if (isIos) "iOS" else "Android")
+            .ifBlank { if (isDesk) "Windows" else if (isIos) "iOS" else "Android" }
+        val chPlatformVer = fp.optString("chPlatformVer", if (isDesk) "15.0.0" else if (isIos) "18.3" else "14.0.0")
+        val arch = fp.optString("arch", if (isDesk) "x86" else if (isIos) "" else "arm")
+        val bitness = fp.optInt("bitness", 64).let { if (it == 32 || it == 64) it else 64 }
+        val model = if (isDesk) "" else if (isIos) "iPhone" else fp.optString("model", "")
+        val browserBrand = fp.optString("browserBrand", if (isIos) "Safari" else "Google Chrome")
+            .ifBlank { if (isIos) "Safari" else "Google Chrome" }
+        val defaultMaj = if (isIos) "18" else "145"
+        val browserMajor = fp.optString(
+            "browserMajor",
+            fp.optInt("chromeMajor", 145).takeIf { it > 0 }?.toString() ?: defaultMaj
+        )
+        val chMajorInt = fp.optInt("chromeMajor", 0)
+        val chMajor = if (chMajorInt > 0) chMajorInt.toString() else browserMajor
+        val chFull = fp.optString("chromeVersion", "$chMajor.0.0.0").ifBlank { "$chMajor.0.0.0" }
+        val fpJsonLit = fp.toString()
+
+        runOnUi {
+            if (webViewAlive && ::webView.isInitialized) {
+                if (updateEngineUa) {
+                    webView.settings.apply {
+                        userAgentString = ua
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        if (isDesk) {
+                            webView.setInitialScale(0)
+                        }
+                        try {
+                            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                                val brands = ArrayList<UserAgentMetadata.BrandVersion>(3)
+                                brands.add(
+                                    UserAgentMetadata.BrandVersion.Builder()
+                                        .setBrand("Not(A:Brand")
+                                        .setMajorVersion("99")
+                                        .setFullVersion("99.0.0.0")
+                                        .build()
+                                )
+                                if (!isIos || browserBrand.contains("Chrome", ignoreCase = true)) {
+                                    brands.add(
+                                        UserAgentMetadata.BrandVersion.Builder()
+                                            .setBrand("Chromium")
+                                            .setMajorVersion(chMajor)
+                                            .setFullVersion(chFull)
+                                            .build()
+                                    )
+                                }
+                                brands.add(
+                                    UserAgentMetadata.BrandVersion.Builder()
+                                        .setBrand(browserBrand)
+                                        .setMajorVersion(browserMajor)
+                                        .setFullVersion(chFull)
+                                        .build()
+                                )
+                                val meta = UserAgentMetadata.Builder()
+                                    .setBrandVersionList(brands)
+                                    .setFullVersion(chFull)
+                                    .setPlatform(chPlatform)
+                                    .setPlatformVersion(chPlatformVer)
+                                    .setArchitecture(arch)
+                                    .setModel(model)
+                                    .setMobile(!isDesk)
+                                    .setBitness(bitness)
+                                    .setWow64(false)
+                                    .build()
+                                WebSettingsCompat.setUserAgentMetadata(this, meta)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                try {
+                    val syncJs = "(function(){try{var p=$fpJsonLit;if(p&&p.ua){try{sessionStorage.setItem('__msp_active_fp',JSON.stringify(p));}catch(e){}window.dispatchEvent(new CustomEvent('__msp_fp_sync',{detail:p}));}}catch(e){}})()"
+                    webView.evaluateJavascript(syncJs, null)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun genProfileAsync(
+        forceDesktop: Boolean? = null,
+        forcePool: String? = null,
+        liveGeoOverride: JSONObject? = null,
+        cb: (JSONObject?) -> Unit
+    ) {
+        val snap = withState(save = false) { st ->
+            val useDesk = forceDesktop ?: st.optBoolean("desktopMode", false)
+            val usePool = normalizeDevicePool(forcePool ?: st.optString("devicePool", "mix"))
+            val senderOn = st.optBoolean("webSenderEnabled", true)
+            val prev = st.optJSONObject("deviceProfile")
+            val exModel = prev?.optString("rawModel", "")?.ifBlank { prev.optString("model", "") }.orEmpty()
+            listOf(
+                useDesk,
+                usePool,
+                senderOn,
+                prev?.optString("ua", "").orEmpty(),
+                exModel,
+                prev?.optString("countryCode", "").orEmpty()
+            )
+        }
+        val useDesktop = snap[0] as Boolean
+        val usePool = snap[1] as String
+        val senderOn = snap[2] as Boolean
+        val excludeUa = snap[3] as String
+        val excludeModel = snap[4] as String
+        val excludeCountry = snap[5] as String
+        val activeGeo = liveGeoOverride ?: cachedIpGeo
+        val geoLit = activeGeo?.toString() ?: "null"
+        main.post {
+            if (isFinishing || isDestroyed || !webViewAlive || !::webView.isInitialized) {
+                cb(applyIpGeoToProfile(buildFallbackFp(useDesktop, usePool), activeGeo, lastLiveGeoCc))
+                return@post
+            }
+            val fpDataSrc = assetSrc("ext/fp_data.js")
+            val optsObj = JSONObject().apply {
+                put("multiLang", false)
+                put("desktopMode", useDesktop)
+                put("devicePool", usePool)
+                put("webSenderEnabled", senderOn)
+                if (excludeUa.isNotBlank()) put("excludeUa", excludeUa)
+                if (excludeModel.isNotBlank()) put("excludeModel", excludeModel)
+                if (excludeCountry.isNotBlank()) put("excludeCountry", excludeCountry)
+            }
+            val script = "(function(){try{if(!window.MSP_FP_DATA){" + fpDataSrc + "}\n" +
+                "if(!window.MSP_FP_DATA)return null;" +
+                "var opts=" + optsObj.toString() + ";opts.ipGeo=" + geoLit + ";" +
+                "return JSON.stringify(window.MSP_FP_DATA.pickDeviceSignature(opts));}catch(e){return null}})()"
+            webView.evaluateJavascript(script) { raw ->
+                val unwrapped = evalUnwrap(raw)
+                val parsed = if (unwrapped.isNotBlank()) {
+                    try {
+                        JSONObject(unwrapped)
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                cb(parsed ?: applyIpGeoToProfile(buildFallbackFp(useDesktop, usePool), activeGeo, lastLiveGeoCc))
+            }
+        }
+    }
+
+    private fun runOnUi(timeoutMs: Long = 2000L, block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+            return
+        }
+        val latch = CountDownLatch(1)
+        main.post {
+            try {
+                if (!isFinishing && !isDestroyed) block()
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    private fun formatRurCookieValue(rawVal: String): String {
+        var v = rawVal.trim()
+        if (v.length >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+            v = v.substring(1, v.length - 1)
+        }
+        v = v
+            .replace("%5C054", "\\054", ignoreCase = true)
+            .replace("%2C", ",", ignoreCase = true)
+            .replace("%3A", ":", ignoreCase = true)
+            .replace("\\\\054", "\\054")
+            .replace(",", "\\054")
+        return if (v.isBlank()) "" else "\"$v\""
+    }
+
+    private fun fullCookieString(): String {
+        val cm = CookieManager.getInstance()
+        cm.flush()
+        val hosts = listOf(
+            "https://accountscenter.instagram.com",
+            "https://instagram.com",
+            "https://www.instagram.com",
+            "https://m.instagram.com",
+            "https://i.instagram.com"
+        )
+        val map = LinkedHashMap<String, String>()
+        for (h in hosts) {
+            val raw = cm.getCookie(h) ?: continue
+            for (part in raw.split(";")) {
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                val k = part.substring(0, eq).trim()
+                val v = part.substring(eq + 1).trim()
+                if (k.isNotEmpty() && v.isNotEmpty() && v != "\"\"") {
+                    map[k] = if (k == "rur") formatRurCookieValue(v) else v
+                }
+            }
+        }
+        val priorityOrder = listOf("datr", "ig_did", "wd", "dpr", "mid", "ds_user_id", "sessionid", "rur", "csrftoken")
+        val ordered = ArrayList<String>(map.size)
+        for (k in priorityOrder) {
+            val v = map[k]
+            if (!v.isNullOrBlank()) ordered.add("$k=$v")
+        }
+        for ((k, v) in map) {
+            if (k !in priorityOrder && k != "ig_lang" && v.isNotBlank()) {
+                ordered.add("$k=$v")
+            }
+        }
+        return ordered.joinToString("; ")
+    }
+
+    inner class Bridge {
+        @JavascriptInterface
+        fun getActiveFpJson(): String {
+            val fp = pendingFp ?: withState(save = false) { it.optJSONObject("deviceProfile") }
+            return fp?.toString() ?: ""
+        }
+
+        @JavascriptInterface
+        fun getIpGeoJson(): String {
+            return cachedIpGeo?.toString() ?: ""
+        }
+
+        @JavascriptInterface
+        fun isWebSenderEnabled(): Boolean {
+            return withState(save = false) { it.optBoolean("webSenderEnabled", true) }
+        }
+
+        @JavascriptInterface
+        fun reportWebRequest(statusCode: Int, path: String) {
+            val label = when {
+                statusCode in 200..299 -> "$statusCode OK"
+                statusCode == 102 -> "Sending"
+                statusCode == 429 -> "429 Limit"
+                statusCode in 400..499 -> "$statusCode Block"
+                statusCode >= 500 -> "$statusCode Err"
+                statusCode == 0 -> "Net Err"
+                else -> "HTTP $statusCode"
+            }
+            lastWebReqStatus = label
+            lastWebReqAt = System.currentTimeMillis()
+            if (statusCode != 102) {
+                main.post { refreshUi() }
+            }
+        }
+
+        @JavascriptInterface
+        fun storageGet(key: String): String {
+            if (key != "meta_shop_pro_v8") return ""
+            return withState(save = false) { it.toString() }
+        }
+
+        @JavascriptInterface
+        fun storageSet(key: String, value: String): String {
+            if (key != "meta_shop_pro_v8") return "ignored"
+            synchronized(stateLock) {
+                try {
+                    val parsed = JSONObject(value)
+                    parsed.put("multiLang", false)
+                    val oldQ = state.optJSONArray("queue")
+                    val newQ = parsed.optJSONArray("queue")
+                    val status = parsed.optString("statusMsg", "")
+                    if (oldQ != null && oldQ.length() > 1 && (newQ == null || newQ.length() == 0) && status != "List cleared") {
+                        parsed.put("queue", oldQ)
+                    }
+                    val oldSheet = state.optJSONArray("sheetLines")
+                    val newSheet = parsed.optJSONArray("sheetLines")
+                    if (oldSheet != null && oldSheet.length() > 0 && (newSheet == null || newSheet.length() == 0) && status != "Sheet cleared") {
+                        parsed.put("sheetLines", oldSheet)
+                    }
+                    state = parsed
+                } catch (_: Exception) {
+                }
+                persistState()
+            }
+            return "ok"
+        }
+
+        @JavascriptInterface
+        fun assetDataUrl(path: String): String {
+            val clean = path.trimStart('/')
+            val bytes = assetBytes("ext/$clean") ?: assetBytes(clean)
+            if (bytes != null) {
+                return "data:image/png;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+            return ""
+        }
+
+        @JavascriptInterface
+        fun saveBlobBase64(name: String, mimeType: String, b64: String): String {
+            return try {
+                val decoded = Base64.decode(b64, Base64.DEFAULT)
+                if (decoded == null || decoded.isEmpty()) return "empty"
+                val savedName = saveFile(decoded, name, mimeType)
+                downloadsCount++
+                lastSavedName = savedName
+                main.post {
+                    if (::dlButton.isInitialized) {
+                        dlButton.text = "\u2b07 $downloadsCount"
+                    }
+                    toast("\u09b8\u09c7\u09ad \u09b9\u09df\u09c7\u099b\u09c7: $savedName")
+                }
+                "ok:$savedName"
+            } catch (e: Exception) {
+                "error:${e.message}"
+            }
+        }
+
+        @JavascriptInterface
+        fun bgMessage(type: String, msgJson: String, extraJson: String): String {
+            val msg = try {
+                if (msgJson.isBlank()) JSONObject() else JSONObject(msgJson)
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            val extra = try {
+                if (extraJson.isBlank()) JSONObject() else JSONObject(extraJson)
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            return handleBgMessage(type, msg, extra)
+        }
+    }
+
+    private fun handleBgMessage(type: String, msg: JSONObject, extra: JSONObject): String {
+        return try {
+            when (type) {
+                "ROTATE_DEVICE_FP" -> {
+                    val (curDesk, curPool) = withState(save = false) {
+                        it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+                    }
+                    val deskOn = if (msg.has("desktopMode")) msg.optBoolean("desktopMode", curDesk) else curDesk
+                    val pool = normalizeDevicePool(msg.optString("devicePool", curPool))
+                    val reload = msg.optBoolean("reload", false)
+                    val ua = extra.optString("ua")
+                    val prevLive = lastLiveGeoCc
+                    val geo = fetchLiveIpGeo(forceRefresh = true)
+                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(deskOn, pool)
+                    if (candidate.optString("webDeviceId").isBlank()) {
+                        candidate.put("webDeviceId", UUID.randomUUID().toString().uppercase(Locale.ROOT))
+                    }
+                    if (candidate.optString("deviceGuid").isBlank()) {
+                        candidate.put("deviceGuid", UUID.randomUUID().toString().lowercase(Locale.ROOT))
+                    }
+                    val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
+                    withState {
+                        it.put("multiLang", false)
+                        it.put("deviceProfile", enriched)
+                    }
+                    pendingFp = enriched
+                    if (reload) {
+                        wipeStorageAndCookiesAsync(destroyFirst = true) {
+                            navigateFresh(LOGIN_URL, recreateInstance = true, navigate = true)
+                        }
+                    } else {
+                        applyFp(enriched, updateEngineUa = false)
+                        setIgSessionCookies(enriched)
+                    }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("deviceProfile", enriched)
+                    }.toString()
+                }
+
+                "SET_DESKTOP_MODE" -> {
+                    val nextDesk = msg.optBoolean("desktopMode", false)
+                    val pool = normalizeDevicePool(
+                        msg.optString("devicePool", withState(save = false) { it.optString("devicePool", "mix") })
+                    )
+                    val navigate = msg.optBoolean("navigate", true)
+                    val prevLive = lastLiveGeoCc
+                    val geo = fetchLiveIpGeo(forceRefresh = true)
+                    val ua = extra.optString("ua")
+                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, pool)
+                    val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
+                    withState {
+                        it.put("desktopMode", nextDesk)
+                        it.put("devicePool", pool)
+                        it.put("multiLang", false)
+                        it.put("deviceProfile", enriched)
+                    }
+                    pendingFp = enriched
+                    main.post {
+                        updateDesktopButtonUi(nextDesk)
+                        updatePoolButtonUi(pool)
+                    }
+                    wipeStorageAndCookiesAsync(destroyFirst = true) {
+                        navigateFresh(LOGIN_URL, recreateInstance = true, navigate = navigate)
+                    }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("desktopMode", nextDesk)
+                        put("devicePool", pool)
+                        put("deviceProfile", enriched)
+                    }.toString()
+                }
+
+                "SET_DEVICE_POOL" -> {
+                    val nextPool = normalizeDevicePool(msg.optString("devicePool", "mix"))
+                    val nextDesk = msg.optBoolean("desktopMode", false)
+                    val navigate = msg.optBoolean("navigate", true)
+                    val prevLive = lastLiveGeoCc
+                    val geo = fetchLiveIpGeo(forceRefresh = true)
+                    val ua = extra.optString("ua")
+                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, nextPool)
+                    val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
+                    withState {
+                        it.put("devicePool", nextPool)
+                        it.put("desktopMode", nextDesk)
+                        it.put("multiLang", false)
+                        it.put("deviceProfile", enriched)
+                    }
+                    pendingFp = enriched
+                    main.post {
+                        updateDesktopButtonUi(nextDesk)
+                        updatePoolButtonUi(nextPool)
+                    }
+                    wipeStorageAndCookiesAsync(destroyFirst = true) {
+                        navigateFresh(LOGIN_URL, recreateInstance = true, navigate = navigate)
+                    }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("devicePool", nextPool)
+                        put("desktopMode", nextDesk)
+                        put("deviceProfile", enriched)
+                    }.toString()
+                }
+
+                "SET_WEB_SENDER" -> {
+                    val enabled = msg.optBoolean("webSenderEnabled", true)
+                    val updatedFp = withState { st ->
+                        st.put("webSenderEnabled", enabled)
+                        val curFp = st.optJSONObject("deviceProfile")
+                        if (curFp != null) {
+                            curFp.put("webSenderEnabled", enabled)
+                            st.put("deviceProfile", curFp)
+                        }
+                        curFp
+                    }
+                    if (updatedFp != null) {
+                        pendingFp = updatedFp
+                        applyFp(updatedFp, updateEngineUa = false)
+                    }
+                    main.post { refreshUi() }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("webSenderEnabled", enabled)
+                    }.toString()
+                }
+
+                "GET_PROFILES_COUNT" -> {
+                    val customArr = withState(save = false) { it.optJSONArray("customProfiles") } ?: JSONArray()
+                    val customCount = customArr.length()
+                    val folderCount = folderPhotos().size
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("count", customCount + folderCount)
+                        put("folderCount", folderCount)
+                        put("customCount", customCount)
+                    }.toString()
+                }
+
+                "PICK_RANDOM_PROFILE_PIC" -> pickRandomPhoto().toString()
+
+                "GET_FULL_COOKIES" -> {
+                    val cookies = fullCookieString()
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("cookieString", cookies)
+                    }.toString()
+                }
+
+                "CLEAR_IG_AND_NEXT" -> {
+                    val rotate = msg.optBoolean("rotateDevice", true)
+                    val (deskOn, pool) = withState(save = false) {
+                        it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+                    }
+                    val redirectUrl = if (msg.has("redirectUrl")) {
+                        msg.optString("redirectUrl").ifBlank { LOGIN_URL }
+                    } else {
+                        LOGIN_URL
+                    }
+                    val navigate = msg.optBoolean("navigate", true)
+                    val prevLive = lastLiveGeoCc
+                    val geo = fetchLiveIpGeo(forceRefresh = true)
+                    val baseFp = if (rotate && extra.optString("ua").isNotBlank()) {
+                        extra
+                    } else if (rotate) {
+                        buildFallbackFp(deskOn, pool)
+                    } else {
+                        withState(save = false) { it.optJSONObject("deviceProfile") } ?: buildFallbackFp(deskOn, pool)
+                    }
+                    val nextFp = applyIpGeoToProfile(baseFp, geo, prevLive)?.also { fp ->
+                        withState {
+                            it.put("multiLang", false)
+                            it.put("deviceProfile", fp)
+                        }
+                    }
+                    if (nextFp != null) {
+                        pendingFp = nextFp
+                    }
+                    wipeStorageAndCookiesAsync(destroyFirst = true) {
+                        navigateFresh(redirectUrl, recreateInstance = true, navigate = navigate)
+                    }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("deviceProfile", nextFp ?: JSONObject.NULL)
+                    }.toString()
+                }
+
+                "OPEN_IG_LOGIN" -> {
+                    val (deskOn, pool) = withState(save = false) {
+                        it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+                    }
+                    val prevLive = lastLiveGeoCc
+                    val geo = fetchLiveIpGeo(forceRefresh = false)
+                    var fp = withState(save = false) { it.optJSONObject("deviceProfile") }
+                    val poolOk = fp != null && (
+                        deskOn ||
+                            pool == "mix" ||
+                            (pool == "iphone" && fp.optString("osFamily").equals("iOS", ignoreCase = true)) ||
+                            (pool == "android" && !fp.optString("osFamily").equals("iOS", ignoreCase = true))
+                        )
+                    if ((fp == null || !poolOk || fp.optString("ua").isBlank() || fp.optBoolean("isDesktop", false) != deskOn)) {
+                        fp = if (extra.optString("ua").isNotBlank()) extra else buildFallbackFp(deskOn, pool)
+                    }
+                    fp = applyIpGeoToProfile(fp, geo, prevLive)
+                    if (fp != null) {
+                        withState {
+                            it.put("multiLang", false)
+                            it.put("deviceProfile", fp)
+                        }
+                        pendingFp = fp
+                    }
+                    navigateFresh(LOGIN_URL, recreateInstance = false, navigate = true)
+                    JSONObject().apply { put("ok", true) }.toString()
+                }
+
+                "CREATE_TEMP_EMAIL" -> {
+                    val prefix = extra.optString("prefix").ifBlank {
+                        "mail" + System.currentTimeMillis().toString(36)
+                    }
+                    val email = createVerifiedTempEmail(prefix)
+                    if (email.isNotEmpty()) {
+                        JSONObject().apply {
+                            put("ok", true)
+                            put("email", email)
+                            put("domain", email.substringAfterLast('@', ""))
+                        }.toString()
+                    } else {
+                        JSONObject().apply {
+                            put("ok", false)
+                            put("error", "Failed to create TempMail.Plus inbox")
+                        }.toString()
+                    }
+                }
+
+                "FETCH_TEMP_MAIL_CODE" -> {
+                    val email = msg.optString("email")
+                    fetchTempMailCode(email).toString()
+                }
+
+                else -> JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Unknown message: $type")
+                }.toString()
+            }
+        } catch (e: Exception) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", e.message ?: "err")
+            }.toString()
+        }
+    }
+
+    private fun folderPhotos(): List<String> {
+        val out = ArrayList<String>()
+        try {
+            val list = assets.list("profiles") ?: return out
+            for (name in list) {
+                val low = name.lowercase(Locale.ROOT)
+                if (low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp")) {
+                    out.add(name)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun pickRandomPhoto(): JSONObject {
+        val customArr = withState(save = false) { it.optJSONArray("customProfiles") } ?: JSONArray()
+        val folderList = folderPhotos()
+        val total = customArr.length() + folderList.size
+        if (total == 0) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "No photos in profiles/ folder")
+            }
+        }
+        val idx = rnd.nextInt(total)
+        if (idx < customArr.length()) {
+            val item = customArr.optJSONObject(idx)
+            val b64 = item?.optString("b64").orEmpty()
+            if (b64.isNotBlank()) {
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("name", "avatar_${System.currentTimeMillis()}_${rnd.nextInt(999)}.jpg")
+                    put("type", item?.optString("type", "image/jpeg") ?: "image/jpeg")
+                    put("b64", b64)
+                    put("poolSize", total)
+                }
+            }
+        }
+        if (folderList.isNotEmpty()) {
+            val file = folderList[rnd.nextInt(folderList.size)]
+            val bytes = assetBytes("profiles/$file")
+                ?: return JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Could not read profiles/$file")
+                }
+            val ext = file.substringAfterLast('.', "jpg").lowercase(Locale.ROOT)
+            val mime = when (ext) {
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                else -> "image/jpeg"
+            }
+            return JSONObject().apply {
+                put("ok", true)
+                put("name", file)
+                put("type", mime)
+                put("b64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                put("poolSize", total)
+            }
+        }
+        return JSONObject().apply {
+            put("ok", false)
+            put("error", "No photos in profiles/ folder")
+        }
+    }
+
+    private fun httpGetJson(urlStr: String): JSONObject? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15000
+                readTimeout = 15000
+                setRequestProperty("Accept", "application/json, text/javascript, */*; q=0.01")
+                setRequestProperty("X-Requested-With", "XMLHttpRequest")
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val body = conn.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
+                JSONObject(body)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun createVerifiedTempEmail(prefix: String): String {
+        val start = rnd.nextInt(TEMP_DOMAINS.size)
+        for (i in TEMP_DOMAINS.indices) {
+            val domain = TEMP_DOMAINS[(start + i) % TEMP_DOMAINS.size]
+            val candidate = "$prefix@$domain"
+            val enc = URLEncoder.encode(candidate, "UTF-8")
+            val res = httpGetJson("https://tempmail.plus/api/mails?email=$enc&limit=20&epin=") ?: continue
+            val ok = res.optBoolean("result", false) || res.has("mail_list") || res.optInt("count", -1) >= 0
+            if (ok) return candidate
+        }
+        return ""
+    }
+
+    private fun fetchTempMailCode(email: String): JSONObject {
+        if (email.isBlank()) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("found", false)
+                put("error", "Empty email")
+            }
+        }
+        val encEmail = URLEncoder.encode(email, "UTF-8")
+        val listRes = httpGetJson("https://tempmail.plus/api/mails?email=$encEmail&limit=20&epin=")
+            ?: return JSONObject().apply {
+                put("ok", false)
+                put("found", false)
+                put("error", "HTTP/network error")
+            }
+        val arr = listRes.optJSONArray("mail_list") ?: JSONArray()
+        if (arr.length() == 0) {
+            return JSONObject().apply {
+                put("ok", true)
+                put("found", false)
+                put("count", 0)
+            }
+        }
+        val mails = ArrayList<JSONObject>(arr.length())
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { mails.add(it) }
+        }
+        val igHint = Regex("instagram|meta|facebook|confirm|code", RegexOption.IGNORE_CASE)
+        val prioritized = mails
+            .sortedByDescending { it.optLong("mail_id", 0L) }
+            .sortedByDescending { m ->
+                val hintStr = "${m.optString("from_name")} ${m.optString("from_mail")} ${m.optString("subject")}"
+                if (igHint.containsMatchIn(hintStr)) 1 else 0
+            }
+            .take(5)
+
+        for (m in prioritized) {
+            val mailId = m.optLong("mail_id", 0L)
+            val subj = m.optString("subject")
+            val subjCode = extractOtp(subj, "", "")
+            if (subjCode.isNotEmpty()) {
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("found", true)
+                    put("code", subjCode)
+                    put("mailId", mailId)
+                    put("subject", subj)
+                }
+            }
+            val detail = httpGetJson(
+                "https://tempmail.plus/api/mails/${URLEncoder.encode(mailId.toString(), "UTF-8")}?email=$encEmail&epin="
+            ) ?: continue
+            val dSubj = detail.optString("subject").ifBlank { subj }
+            val dText = detail.optString("text")
+            val dHtml = detail.optString("html")
+            val fullCode = extractOtp(dSubj, dText, dHtml)
+            if (fullCode.isNotEmpty()) {
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("found", true)
+                    put("code", fullCode)
+                    put("mailId", mailId)
+                    put("subject", dSubj)
+                }
+            }
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("found", false)
+            put("count", arr.length())
+        }
+    }
+
+    private fun stripHtmlForOtp(html: String): String {
+        var s = Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE).replace(html, " ")
+        s = Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE).replace(s, " ")
+        s = Regex("<[^>]+>").replace(s, " ")
+        s = Regex("&nbsp;", RegexOption.IGNORE_CASE).replace(s, " ")
+        s = Regex("&amp;", RegexOption.IGNORE_CASE).replace(s, "&")
+        s = Regex("&#\\d+;").replace(s, " ")
+        return Regex("\\s+").replace(s, " ").trim()
+    }
+
+    private fun extractOtp(subject: String, text: String, html: String): String {
+        val candidates = listOf(subject, text, stripHtmlForOtp(html))
+        for (src in candidates) {
+            if (src.isBlank()) continue
+            for (rx in OTP_CTX) {
+                val g = rx.find(src)?.groupValues?.getOrNull(1)
+                if (!g.isNullOrEmpty()) return g
+            }
+        }
+        for (src in candidates) {
+            if (src.isBlank()) continue
+            val noHex = HEX6.replace(src, " ")
+            val g = STANDALONE6.find(noHex)?.groupValues?.getOrNull(1)
+            if (!g.isNullOrEmpty()) return g
+        }
+        return ""
+    }
+
+    private fun saveFile(bytes: ByteArray, fileName: String, mimeType: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore insert failed for $fileName")
+            try {
+                val out = contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Downloads/$fileName (\u09b2\u09bf\u0996\u09a4\u09c7 \u09ac\u09cd\u09af\u09b0\u09cd\u09a5)")
+                out.use { it.write(bytes) }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                return "Downloads/$fileName"
+            } catch (e: Exception) {
+                try {
+                    contentResolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            }
+        } else {
+            return try {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                val f = File(dir, fileName)
+                FileOutputStream(f).use { it.write(bytes) }
+                f.absolutePath
+            } catch (_: Exception) {
+                val appDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                appDir.mkdirs()
+                val f = File(appDir, fileName)
+                FileOutputStream(f).use { it.write(bytes) }
+                f.absolutePath
+            }
+        }
+    }
+
+    private fun refreshUi() {
+        if (!::statusView.isInitialized) return
+        val snap = withState(save = false) { st ->
+            val deskOn = st.optBoolean("desktopMode", false)
+            val pool = normalizeDevicePool(st.optString("devicePool", "mix"))
+            updateDesktopButtonUi(deskOn)
+            updatePoolButtonUi(pool)
+            val fp = st.optJSONObject("deviceProfile")
+            val cc = fp?.optString("countryCode")?.takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("countryCode").orEmpty()
+            val did = fp?.optString("webDeviceId")?.trim().orEmpty()
+            val ip = fp?.optString("ip")?.takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("ip").orEmpty()
+            val fpStr = if (fp != null && (fp.optString("model").isNotBlank() || fp.optString("osFamily").isNotBlank())) {
+                val isDeskFp = fp.optBoolean("isDesktop", false)
+                val isIosFp = fp.optString("osFamily").equals("iOS", ignoreCase = true)
+                val modeTag = if (isDeskFp) "DESK" else "MOB"
+                val devTag = if (isDeskFp) {
+                    fp.optString("osFamily", "Desktop")
+                } else if (isIosFp) {
+                    fp.optString("rawModel", "").ifBlank { fp.optString("model", "iPhone") }
+                } else {
+                    val b = fp.optString("brand", "").trim()
+                    val m = fp.optString("model", "").trim()
+                    if (b.isNotBlank() && !m.startsWith(b, ignoreCase = true)) "$b $m" else m
+                }
+                val verTag = if (isDeskFp) {
+                    "C${fp.optString("browserMajor", fp.optString("chromeMajor"))}"
+                } else if (isIosFp) {
+                    "iOS${fp.optString("chPlatformVer")}"
+                } else {
+                    "A${fp.optString("androidVer")} C${fp.optString("chromeMajor")}"
+                }
+                val locTag = if (cc.isNotBlank()) "EN/$cc" else "EN"
+                val didTag = if (did.length >= 4) " · id:${did.take(4).lowercase(Locale.ROOT)}" else ""
+                val senderOn = st.optBoolean("webSenderEnabled", true)
+                val reqFresh = lastWebReqStatus.isNotBlank() && (System.currentTimeMillis() - lastWebReqAt < 15000L)
+                val senderTag = if (!senderOn) {
+                    " · Sender:OFF"
+                } else if (reqFresh) {
+                    " · Web:$lastWebReqStatus"
+                } else {
+                    " · Sender:ON"
+                }
+                val ipTag = if (ip.isNotBlank()) " · $ip" else ""
+                "$modeTag $devTag \u00b7 $verTag \u00b7 $locTag$didTag$senderTag$ipTag"
+            } else {
+                "FP: rotating\u2026"
+            }
+            val status = st.optString("statusMsg", "Ready")
+            val qLen = st.optJSONArray("queue")?.length() ?: 0
+            val done = st.optInt("completedCount", 0)
+            val skipped = st.optInt("skippedCount", 0)
+            "\u3014$qLen ID \u00b7 \u09b8\u09ab\u09b2 $done \u00b7 \u09b8\u09cd\u0995\u09bf\u09aa $skipped\u3015 $status \u00b7 $fpStr"
+        }
+        statusView.text = snap
+    }
+
+    private fun toast(msg: String) {
+        main.post {
+            if (!isFinishing && !isDestroyed) {
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun jsQuote(s: String): String = JSONObject.quote(s)
+
+    private fun evalUnwrap(raw: String?): String {
+        if (raw == null || raw == "null" || raw == "undefined") return ""
+        return try {
+            val wrapped = "{\"v\":$raw}"
+            val v = JSONObject(wrapped).opt("v")
+            if (v == null || v === JSONObject.NULL) "" else v.toString()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+}
