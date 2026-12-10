@@ -104,6 +104,10 @@ class MainActivity : ComponentActivity() {
     private var lastWebReqStatus: String = ""
     @Volatile
     private var lastWebReqAt: Long = 0L
+    @Volatile
+    private var realChromeMajor: Int = 0
+    @Volatile
+    private var realChromeVersion: String = ""
     private val ipGeoLock = Object()
     private val assetCache = HashMap<String, String>()
 
@@ -296,6 +300,7 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
 
         loadState()
+        detectRealChromeVersion()
         val initialFp = ensureInitialFp()
         buildUi()
         LicenseGate.attach(this)
@@ -849,10 +854,11 @@ class MainActivity : ComponentActivity() {
                 put("hasUaData", true)
                 put("arch", "x86")
                 put("bitness", "64")
-                put("chromeMajor", 145)
-                put("chromeVersion", "145.0.0.0")
+                val dChMaj = if (realChromeMajor in 120..150) realChromeMajor else 145
+                put("chromeMajor", dChMaj)
+                put("chromeVersion", "$dChMaj.0.0.0")
                 put("browserBrand", "Google Chrome")
-                put("browserMajor", "145")
+                put("browserMajor", dChMaj.toString())
                 put("dpr", 1)
                 put("locale", "en-US")
                 put("igLang", "en")
@@ -874,7 +880,7 @@ class MainActivity : ComponentActivity() {
                 put("audioDelta", 0.000002)
                 put(
                     "ua",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$dChMaj.0.0.0 Safari/537.36"
                 )
             }
         } else if (normPool == "iphone") {
@@ -953,10 +959,12 @@ class MainActivity : ComponentActivity() {
                 put("hasUaData", true)
                 put("arch", "arm")
                 put("bitness", "64")
-                put("chromeMajor", 145)
-                put("chromeVersion", "145.0.7632.159")
+                val chMaj = if (realChromeMajor in 120..150) realChromeMajor else 145
+                val chFull = if (realChromeVersion.isNotBlank() && chMaj == realChromeMajor) realChromeVersion else "$chMaj.0.7632.159"
+                put("chromeMajor", chMaj)
+                put("chromeVersion", chFull)
                 put("browserBrand", "Google Chrome")
-                put("browserMajor", "145")
+                put("browserMajor", chMaj.toString())
                 put("build", "UP1A.231005.007")
                 put("dpr", 2.625)
                 put("locale", "en-US")
@@ -979,7 +987,7 @@ class MainActivity : ComponentActivity() {
                 put("audioDelta", 0.000002)
                 put(
                     "ua",
-                    "Mozilla/5.0 (Linux; Android 14; SM-A556E Build/UP1A.231005.007) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.7632.159 Mobile Safari/537.36"
+                    "Mozilla/5.0 (Linux; Android 14; SM-A556E Build/UP1A.231005.007) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chFull Mobile Safari/537.36"
                 )
             }
         }
@@ -1025,19 +1033,32 @@ class MainActivity : ComponentActivity() {
         return mapOf("Accept-Language" to headerVal)
     }
 
+    private fun detectRealChromeVersion() {
+        try {
+            val defUa = WebSettings.getDefaultUserAgent(this)
+            val m = Regex("Chrome/(\\d+)\\.(\\d+\\.\\d+\\.\\d+)").find(defUa)
+            if (m != null) {
+                val maj = m.groupValues[1].toIntOrNull() ?: 0
+                if (maj in 100..150) {
+                    realChromeMajor = maj
+                    realChromeVersion = "${m.groupValues[1]}.${m.groupValues[2]}"
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun setIgSessionCookies(profile: JSONObject?) {
         try {
             val cm = CookieManager.getInstance()
-            val did = profile?.optString("webDeviceId")?.trim().orEmpty()
+            val loc = profile?.optString("locale")?.trim().orEmpty()
+            val lang = if (loc.startsWith("en", ignoreCase = true)) "en" else "en"
             val hosts = listOf(
                 "https://www.instagram.com/",
                 "https://accountscenter.instagram.com/"
             )
             for (h in hosts) {
-                cm.setCookie(h, "ig_lang=en; Domain=.instagram.com; Path=/; Secure")
-                if (did.isNotBlank()) {
-                    cm.setCookie(h, "ig_did=$did; Domain=.instagram.com; Path=/; Secure")
-                }
+                cm.setCookie(h, "ig_lang=$lang; Domain=.instagram.com; Path=/; Secure")
             }
             cm.flush()
         } catch (_: Exception) {
@@ -1252,22 +1273,19 @@ class MainActivity : ComponentActivity() {
             val liveCc = geo.optString("countryCode", "").trim().uppercase(Locale.ROOT)
             val liveTz = geo.optString("timezone", "").trim()
             if (ip.isNotBlank()) copy.put("ip", ip)
-            val liveChanged = liveCc.isNotBlank() &&
-                prevLiveCc.isNotBlank() &&
-                !liveCc.equals(prevLiveCc, ignoreCase = true)
             if (liveCc.isNotBlank()) {
                 lastLiveGeoCc = liveCc
+                copy.put("countryCode", liveCc)
+                copy.put("countryMode", "live")
             }
-            val curCc = copy.optString("countryCode", "").trim()
-            if (curCc.isBlank() || liveChanged) {
-                if (liveCc.isNotBlank()) copy.put("countryCode", liveCc)
-                if (liveTz.isNotBlank()) {
-                    copy.put("timezone", liveTz)
-                    copy.put("tz", liveTz)
-                    val off = if (geo.has("tzOff")) geo.optInt("tzOff") else (tzOffsetMinutesForId(liveTz) ?: copy.optInt("tzOff", 0))
-                    copy.put("tzOff", off)
-                }
+            if (liveTz.isNotBlank()) {
+                copy.put("timezone", liveTz)
+                copy.put("tz", liveTz)
+                val off = if (geo.has("tzOff")) geo.optInt("tzOff") else (tzOffsetMinutesForId(liveTz) ?: copy.optInt("tzOff", 0))
+                copy.put("tzOff", off)
             }
+            val city = geo.optString("city", "").trim()
+            if (city.isNotBlank()) copy.put("city", city)
             copy
         } catch (_: Exception) {
             fp
@@ -1637,14 +1655,15 @@ class MainActivity : ComponentActivity() {
                         if (isDesk) {
                             webView.setInitialScale(0)
                         }
+                        val hasUaData = fp.optBoolean("hasUaData", !isIos)
                         try {
-                            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                            if (hasUaData && WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
                                 val brands = ArrayList<UserAgentMetadata.BrandVersion>(3)
                                 brands.add(
                                     UserAgentMetadata.BrandVersion.Builder()
                                         .setBrand("Not(A:Brand")
-                                        .setMajorVersion("99")
-                                        .setFullVersion("99.0.0.0")
+                                        .setMajorVersion("24")
+                                        .setFullVersion("24.0.0.0")
                                         .build()
                                 )
                                 if (!isIos || browserBrand.contains("Chrome", ignoreCase = true)) {
@@ -1729,6 +1748,8 @@ class MainActivity : ComponentActivity() {
                 put("desktopMode", useDesktop)
                 put("devicePool", usePool)
                 put("webSenderEnabled", senderOn)
+                if (realChromeMajor in 100..150) put("realChromeMajor", realChromeMajor)
+                if (realChromeVersion.isNotBlank()) put("realChromeVersion", realChromeVersion)
                 if (excludeUa.isNotBlank()) put("excludeUa", excludeUa)
                 if (excludeModel.isNotBlank()) put("excludeModel", excludeModel)
                 if (excludeCountry.isNotBlank()) put("excludeCountry", excludeCountry)
@@ -1833,6 +1854,14 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun getIpGeoJson(): String {
             return cachedIpGeo?.toString() ?: ""
+        }
+
+        @JavascriptInterface
+        fun getRealChromeInfo(): String {
+            return JSONObject().apply {
+                put("major", realChromeMajor)
+                put("version", realChromeVersion)
+            }.toString()
         }
 
         @JavascriptInterface
