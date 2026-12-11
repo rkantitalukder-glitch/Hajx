@@ -232,6 +232,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun normalizeBrowserType(raw: String?): String {
+        return when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "chrome" -> "chrome"
+            "firefox", "ff", "gecko" -> "firefox"
+            else -> "mix"
+        }
+    }
+
+    private fun normalizeSelectedLang(raw: String?): String = BrowserHelpers.normalizeLangCode(raw)
+
     private fun defaultState(): JSONObject = JSONObject().apply {
         put("queue", JSONArray())
         put("password", "")
@@ -240,6 +250,8 @@ class MainActivity : ComponentActivity() {
         put("autoProfilePhoto", false)
         put("autoMailOnRegistered", true)
         put("multiLang", false)
+        put("selectedLang", "en")
+        put("browserType", "mix")
         put("desktopMode", false)
         put("devicePool", "mix")
         put("webSenderEnabled", true)
@@ -299,7 +311,10 @@ class MainActivity : ComponentActivity() {
                     parsed.put(k, def.get(k))
                 }
             }
-            parsed.put("multiLang", false)
+            val selLang = normalizeSelectedLang(parsed.optString("selectedLang", "en"))
+            parsed.put("selectedLang", selLang)
+            parsed.put("multiLang", selLang != "en")
+            parsed.put("browserType", normalizeBrowserType(parsed.optString("browserType", "mix")))
             parsed.put("devicePool", normalizeDevicePool(parsed.optString("devicePool", "mix")))
             parsed.put("webSenderEnabled", parsed.optBoolean("webSenderEnabled", true))
             if (!parsed.has("autoMailOnRegistered")) {
@@ -1444,24 +1459,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openSheetAndToolsModal() {
-        val (rows, deskOn, pool, autoMail) = withState(save = false) { st ->
+        val snap = withState(save = false) { st ->
             val arrStr = st.optJSONArray("sheetLines")?.toString() ?: "[]"
-            Quad(
-                JSONArray(arrStr),
-                st.optBoolean("desktopMode", false),
-                normalizeDevicePool(st.optString("devicePool", "mix")),
-                st.optBoolean("autoMailOnRegistered", true)
+            SheetModalSnap(
+                rows = JSONArray(arrStr),
+                desktopMode = st.optBoolean("desktopMode", false),
+                devicePool = normalizeDevicePool(st.optString("devicePool", "mix")),
+                browserType = normalizeBrowserType(st.optString("browserType", "mix")),
+                selectedLang = normalizeSelectedLang(st.optString("selectedLang", "en")),
+                autoMailOnRegistered = st.optBoolean("autoMailOnRegistered", true)
             )
         }
         BrowserHelpers.showSheetAndToolsDialog(
             ctx = this,
-            sheetRows = rows,
-            desktopMode = deskOn,
-            devicePool = pool,
-            autoMailOnRegistered = autoMail,
+            sheetRows = snap.rows,
+            desktopMode = snap.desktopMode,
+            devicePool = snap.devicePool,
+            browserType = snap.browserType,
+            selectedLang = snap.selectedLang,
+            autoMailOnRegistered = snap.autoMailOnRegistered,
             fpBadge = formatFpBadgeShort(activeTab().fp),
             onToggleDesktop = { toggleDesktopModeAction() },
             onTogglePool = { toggleDevicePoolAction() },
+            onToggleBrowser = { toggleBrowserTypeAction() },
+            onSelectLanguage = { openLanguagePickerAction() },
             onToggleAutoMail = { toggleAutoMailAction() },
             onRotateActiveFp = {
                 toast("Rotating Tab ${activeTabIndex + 1} FP…")
@@ -1475,7 +1496,7 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onCopyTsv = {
-                val tsv = buildSheetTsv(rows)
+                val tsv = buildSheetTsv(snap.rows)
                 if (tsv.isBlank()) {
                     toast("Sheet is empty")
                 } else {
@@ -1483,10 +1504,10 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onExportXlsx = {
-                if (rows.length() == 0) {
+                if (snap.rows.length() == 0) {
                     toast("No saved accounts to export")
                 } else {
-                    exportSheetXlsx(rows)
+                    exportSheetXlsx(snap.rows)
                 }
             },
             onDeleteRow = { rowIdx ->
@@ -1515,7 +1536,14 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+    private data class SheetModalSnap(
+        val rows: JSONArray,
+        val desktopMode: Boolean,
+        val devicePool: String,
+        val browserType: String,
+        val selectedLang: String,
+        val autoMailOnRegistered: Boolean
+    )
 
     private fun buildSheetTsv(rows: JSONArray): String {
         val sb = StringBuilder()
@@ -1655,13 +1683,85 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun buildFallbackFp(desktopMode: Boolean, devicePool: String = "mix"): JSONObject {
+    private fun buildFallbackFp(
+        desktopMode: Boolean,
+        devicePool: String = "mix",
+        browserType: String = "mix",
+        selectedLang: String = "en"
+    ): JSONObject {
         val normPool = normalizeDevicePool(devicePool)
+        val normBrowser = normalizeBrowserType(browserType)
+        val normLang = normalizeSelectedLang(selectedLang)
+        val useFirefox = when (normBrowser) {
+            "firefox" -> true
+            "chrome" -> false
+            else -> rnd.nextInt(100) < 35
+        }
+        val langSpec = BrowserHelpers.resolveLanguageSpec(normLang, "US")
         val webDeviceId = UUID.randomUUID().toString().uppercase(Locale.ROOT)
         val deviceGuid = UUID.randomUUID().toString().lowercase(Locale.ROOT)
         val webSessionId = UUID.randomUUID().toString().replace("-", "").take(6).lowercase(Locale.ROOT)
         val senderOn = withState(save = false) { it.optBoolean("webSenderEnabled", true) }
-        return if (desktopMode) {
+        val ffMajor = 138
+        return if (desktopMode && useFirefox) {
+            JSONObject().apply {
+                put("id", "fp_ff_desk_" + System.currentTimeMillis().toString(36))
+                put("webDeviceId", webDeviceId)
+                put("deviceGuid", deviceGuid)
+                put("webSessionId", webSessionId)
+                put("webAppId", "936619743392459")
+                put("connectionType", "WIFI")
+                put("webSenderEnabled", senderOn)
+                put("devicePool", normPool)
+                put("browserType", "firefox")
+                put("selectedLang", normLang)
+                put("langCode", langSpec.code)
+                put("isDesktop", true)
+                put("desktopMode", true)
+                put("osFamily", "Windows")
+                put("brand", "Windows")
+                put("rawModel", "Win32")
+                put("model", "Windows 11")
+                put("androidVer", 15)
+                put("platform", "Win32")
+                put("oscpu", "Windows NT 10.0; Win64; x64")
+                put("chPlatform", "Windows")
+                put("chPlatformVer", "15.0.0")
+                put("vendor", "")
+                put("productSub", "20100101")
+                put("buildID", "20181001000000")
+                put("hasUaData", false)
+                put("arch", "x86")
+                put("bitness", "64")
+                put("chromeMajor", 0)
+                put("chromeVersion", "$ffMajor.0")
+                put("browserBrand", "Firefox")
+                put("browserMajor", ffMajor.toString())
+                put("dpr", 1)
+                put("locale", langSpec.locale)
+                put("igLang", langSpec.igLang)
+                put("countryCode", "US")
+                put("tz", "America/New_York")
+                put("tzOff", 300)
+                put("lat", 40.7128)
+                put("lon", -74.0060)
+                put("geoAccuracy", 10.0)
+                put("city", "New York, USA")
+                put("screenW", 1920)
+                put("screenH", 1080)
+                put("cores", 8)
+                put("memory", JSONObject.NULL)
+                put("maxTouchPoints", 0)
+                put("gpuVendor", "Mozilla")
+                put("gpuRenderer", "NVIDIA GeForce RTX 3060, or similar")
+                put("canvasDelta", 1)
+                put("audioDelta", 0.000002)
+                put(
+                    "ua",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:$ffMajor.0) Gecko/20100101 Firefox/$ffMajor.0"
+                )
+            }
+        } else if (desktopMode) {
             JSONObject().apply {
                 put("id", "fp_desk_" + System.currentTimeMillis().toString(36))
                 put("webDeviceId", webDeviceId)
@@ -1671,6 +1771,9 @@ class MainActivity : ComponentActivity() {
                 put("connectionType", "WIFI")
                 put("webSenderEnabled", senderOn)
                 put("devicePool", normPool)
+                put("browserType", "chrome")
+                put("selectedLang", normLang)
+                put("langCode", langSpec.code)
                 put("isDesktop", true)
                 put("desktopMode", true)
                 put("osFamily", "Windows")
@@ -1682,6 +1785,7 @@ class MainActivity : ComponentActivity() {
                 put("chPlatform", "Windows")
                 put("chPlatformVer", "15.0.0")
                 put("vendor", "Google Inc.")
+                put("productSub", "20030107")
                 put("hasUaData", true)
                 put("arch", "x86")
                 put("bitness", "64")
@@ -1691,8 +1795,8 @@ class MainActivity : ComponentActivity() {
                 put("browserBrand", "Google Chrome")
                 put("browserMajor", dChMaj.toString())
                 put("dpr", 1)
-                put("locale", "en-US")
-                put("igLang", "en")
+                put("locale", langSpec.locale)
+                put("igLang", langSpec.igLang)
                 put("countryCode", "US")
                 put("tz", "America/New_York")
                 put("tzOff", 300)
@@ -1714,9 +1818,9 @@ class MainActivity : ComponentActivity() {
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$dChMaj.0.0.0 Safari/537.36"
                 )
             }
-        } else if (normPool == "iphone") {
+        } else if (normPool == "iphone" && useFirefox) {
             JSONObject().apply {
-                put("id", "fp_ios_" + System.currentTimeMillis().toString(36))
+                put("id", "fp_ff_ios_" + System.currentTimeMillis().toString(36))
                 put("webDeviceId", webDeviceId)
                 put("deviceGuid", deviceGuid)
                 put("webSessionId", webSessionId)
@@ -1724,6 +1828,9 @@ class MainActivity : ComponentActivity() {
                 put("connectionType", "WIFI")
                 put("webSenderEnabled", senderOn)
                 put("devicePool", "iphone")
+                put("browserType", "firefox")
+                put("selectedLang", normLang)
+                put("langCode", langSpec.code)
                 put("isDesktop", false)
                 put("desktopMode", false)
                 put("osFamily", "iOS")
@@ -1735,6 +1842,63 @@ class MainActivity : ComponentActivity() {
                 put("chPlatform", "iOS")
                 put("chPlatformVer", "18.3")
                 put("vendor", "Apple Computer, Inc.")
+                put("productSub", "20030107")
+                put("hasUaData", false)
+                put("arch", "")
+                put("bitness", 64)
+                put("chromeMajor", 0)
+                put("chromeVersion", "$ffMajor.0")
+                put("browserBrand", "Firefox")
+                put("browserMajor", ffMajor.toString())
+                put("dpr", 3)
+                put("locale", langSpec.locale)
+                put("igLang", langSpec.igLang)
+                put("countryCode", "US")
+                put("tz", "America/New_York")
+                put("tzOff", 300)
+                put("lat", 40.7128)
+                put("lon", -74.0060)
+                put("geoAccuracy", 10.0)
+                put("city", "New York, USA")
+                put("screenW", 393)
+                put("screenH", 852)
+                put("cores", 6)
+                put("memory", 6)
+                put("maxTouchPoints", 5)
+                put("gpuVendor", "Apple Inc.")
+                put("gpuRenderer", "Apple GPU")
+                put("canvasDelta", 1)
+                put("audioDelta", 0.000002)
+                put(
+                    "ua",
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/$ffMajor.0 Mobile/15E148 Safari/605.1.15"
+                )
+            }
+        } else if (normPool == "iphone") {
+            JSONObject().apply {
+                put("id", "fp_ios_" + System.currentTimeMillis().toString(36))
+                put("webDeviceId", webDeviceId)
+                put("deviceGuid", deviceGuid)
+                put("webSessionId", webSessionId)
+                put("webAppId", "936619743392459")
+                put("connectionType", "WIFI")
+                put("webSenderEnabled", senderOn)
+                put("devicePool", "iphone")
+                put("browserType", "chrome")
+                put("selectedLang", normLang)
+                put("langCode", langSpec.code)
+                put("isDesktop", false)
+                put("desktopMode", false)
+                put("osFamily", "iOS")
+                put("brand", "Apple")
+                put("rawModel", "iPhone 15 Pro")
+                put("model", "iPhone")
+                put("androidVer", 0)
+                put("platform", "iPhone")
+                put("chPlatform", "iOS")
+                put("chPlatformVer", "18.3")
+                put("vendor", "Apple Computer, Inc.")
+                put("productSub", "20030107")
                 put("hasUaData", false)
                 put("arch", "")
                 put("bitness", 64)
@@ -1743,8 +1907,8 @@ class MainActivity : ComponentActivity() {
                 put("browserBrand", "Safari")
                 put("browserMajor", "18")
                 put("dpr", 3)
-                put("locale", "en-US")
-                put("igLang", "en")
+                put("locale", langSpec.locale)
+                put("igLang", langSpec.igLang)
                 put("countryCode", "US")
                 put("tz", "America/New_York")
                 put("tzOff", 300)
@@ -1766,6 +1930,65 @@ class MainActivity : ComponentActivity() {
                     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
                 )
             }
+        } else if (useFirefox) {
+            JSONObject().apply {
+                put("id", "fp_ff_mob_" + System.currentTimeMillis().toString(36))
+                put("webDeviceId", webDeviceId)
+                put("deviceGuid", deviceGuid)
+                put("webSessionId", webSessionId)
+                put("webAppId", "936619743392459")
+                put("connectionType", "WIFI")
+                put("webSenderEnabled", senderOn)
+                put("devicePool", normPool)
+                put("browserType", "firefox")
+                put("selectedLang", normLang)
+                put("langCode", langSpec.code)
+                put("isDesktop", false)
+                put("desktopMode", false)
+                put("osFamily", "Android")
+                put("brand", "Samsung")
+                put("rawModel", "SM-A556E")
+                put("model", "SM-A556E")
+                put("androidVer", 14)
+                put("platform", "Linux aarch64")
+                put("oscpu", "Linux aarch64")
+                put("chPlatform", "Android")
+                put("chPlatformVer", "14.0.0")
+                put("vendor", "")
+                put("productSub", "20100101")
+                put("buildID", "20181001000000")
+                put("hasUaData", false)
+                put("arch", "arm")
+                put("bitness", "64")
+                put("chromeMajor", 0)
+                put("chromeVersion", "$ffMajor.0")
+                put("browserBrand", "Firefox")
+                put("browserMajor", ffMajor.toString())
+                put("build", "UP1A.231005.007")
+                put("dpr", 2.625)
+                put("locale", langSpec.locale)
+                put("igLang", langSpec.igLang)
+                put("countryCode", "US")
+                put("tz", "America/New_York")
+                put("tzOff", 300)
+                put("lat", 40.7128)
+                put("lon", -74.0060)
+                put("geoAccuracy", 10.0)
+                put("city", "New York, USA")
+                put("screenW", 384)
+                put("screenH", 854)
+                put("cores", 8)
+                put("memory", JSONObject.NULL)
+                put("maxTouchPoints", 5)
+                put("gpuVendor", "ARM")
+                put("gpuRenderer", "Mali-G68 MP5")
+                put("canvasDelta", 1)
+                put("audioDelta", 0.000002)
+                put(
+                    "ua",
+                    "Mozilla/5.0 (Android 14; Mobile; rv:$ffMajor.0) Gecko/$ffMajor.0 Firefox/$ffMajor.0"
+                )
+            }
         } else {
             JSONObject().apply {
                 put("id", "fp_mob_" + System.currentTimeMillis().toString(36))
@@ -1776,6 +1999,9 @@ class MainActivity : ComponentActivity() {
                 put("connectionType", "WIFI")
                 put("webSenderEnabled", senderOn)
                 put("devicePool", normPool)
+                put("browserType", "chrome")
+                put("selectedLang", normLang)
+                put("langCode", langSpec.code)
                 put("isDesktop", false)
                 put("desktopMode", false)
                 put("osFamily", "Android")
@@ -1787,6 +2013,7 @@ class MainActivity : ComponentActivity() {
                 put("chPlatform", "Android")
                 put("chPlatformVer", "14.0.0")
                 put("vendor", "Google Inc.")
+                put("productSub", "20030107")
                 put("hasUaData", true)
                 put("arch", "arm")
                 put("bitness", "64")
@@ -1798,8 +2025,8 @@ class MainActivity : ComponentActivity() {
                 put("browserMajor", chMaj.toString())
                 put("build", "UP1A.231005.007")
                 put("dpr", 2.625)
-                put("locale", "en-US")
-                put("igLang", "en")
+                put("locale", langSpec.locale)
+                put("igLang", langSpec.igLang)
                 put("countryCode", "US")
                 put("tz", "America/New_York")
                 put("tzOff", 300)
@@ -1825,9 +2052,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun ensureInitialFp(tabIndex: Int): JSONObject {
-        val (deskOn, pool) = withState(save = false) {
-            it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
-        }
+        val (deskOn, pool, browser, selLang) = withState(save = false) { st ->
+            listOf(
+                st.optBoolean("desktopMode", false),
+                normalizeDevicePool(st.optString("devicePool", "mix")),
+                normalizeBrowserType(st.optString("browserType", "mix")),
+                normalizeSelectedLang(st.optString("selectedLang", "en"))
+            )
+        }.let { Quad(it[0] as Boolean, it[1] as String, it[2] as String, it[3] as String) }
         val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
         val existing = withState(save = false) { it.optJSONObject(stateKey) }
         val poolOk = existing != null && (
@@ -1836,31 +2068,50 @@ class MainActivity : ComponentActivity() {
                 (pool == "iphone" && existing.optString("osFamily").equals("iOS", ignoreCase = true)) ||
                 (pool == "android" && !existing.optString("osFamily").equals("iOS", ignoreCase = true))
             )
+        val isFfFp = existing?.optString("browserBrand").equals("Firefox", ignoreCase = true)
+        val browserOk = when (browser) {
+            "firefox" -> isFfFp
+            "chrome" -> !isFfFp
+            else -> true
+        }
+        val langOk = existing?.optString("selectedLang", "en").equals(selLang, ignoreCase = true)
         if (existing != null &&
             poolOk &&
+            browserOk &&
+            langOk &&
             existing.optString("ua").isNotBlank() &&
             existing.optString("webDeviceId").isNotBlank() &&
-            existing.optBoolean("isDesktop", false) == deskOn &&
-            existing.optString("igLang", "en").equals("en", ignoreCase = true)
+            existing.optBoolean("isDesktop", false) == deskOn
         ) {
             return existing
         }
-        val fallback = buildFallbackFp(deskOn, pool)
+        val fallback = buildFallbackFp(deskOn, pool, browser, selLang)
         withState(save = true) {
-            it.put("multiLang", false)
+            it.put("selectedLang", selLang)
+            it.put("multiLang", selLang != "en")
+            it.put("browserType", browser)
             it.put("devicePool", pool)
             it.put(stateKey, fallback)
         }
         return fallback
     }
 
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     private fun acceptLangHeaders(profile: JSONObject?): Map<String, String> {
+        val selLang = withState(save = false) { it.optString("selectedLang", "en") }
         val rawLoc = profile?.optString("locale")?.trim().orEmpty()
-        val loc = if (rawLoc.startsWith("en", ignoreCase = true)) rawLoc else "en-US"
-        val headerVal = if (loc.equals("en-US", ignoreCase = true)) {
-            "en-US,en;q=0.9"
-        } else {
-            "$loc,en-US;q=0.9,en;q=0.8"
+        val cc = profile?.optString("countryCode")?.trim().orEmpty()
+        val spec = BrowserHelpers.resolveLanguageSpec(
+            profile?.optString("selectedLang")?.ifBlank { selLang } ?: selLang,
+            cc
+        )
+        val loc = if (rawLoc.isNotBlank()) rawLoc else spec.locale
+        val baseLang = loc.substringBefore('-').lowercase(Locale.ROOT)
+        val headerVal = when {
+            loc.equals("en-US", ignoreCase = true) -> "en-US,en;q=0.9"
+            baseLang == "en" -> "$loc,en;q=0.9"
+            else -> "$loc,$baseLang;q=0.9,en-US;q=0.8,en;q=0.7"
         }
         return mapOf("Accept-Language" to headerVal)
     }
@@ -1883,10 +2134,16 @@ class MainActivity : ComponentActivity() {
     private fun setIgSessionCookies(tabIndex: Int, profile: JSONObject?) {
         try {
             val cm = getCookieManagerForTab(tabIndex)
-            val loc = profile?.optString("locale")?.trim().orEmpty()
-            val lang = if (loc.startsWith("en", ignoreCase = true)) "en" else "en"
+            val selLang = withState(save = false) { it.optString("selectedLang", "en") }
+            val cc = profile?.optString("countryCode")?.trim().orEmpty()
+            val spec = BrowserHelpers.resolveLanguageSpec(
+                profile?.optString("selectedLang")?.ifBlank { selLang } ?: selLang,
+                cc
+            )
+            val lang = profile?.optString("igLang")?.trim()?.takeIf { it.isNotBlank() } ?: spec.igLang
             val hosts = listOf(
                 "https://www.instagram.com/",
+                "https://m.instagram.com/",
                 "https://accountscenter.instagram.com/"
             )
             for (h in hosts) {
@@ -2113,26 +2370,38 @@ class MainActivity : ComponentActivity() {
 
     private fun applyIpGeoToProfile(fp: JSONObject?, geo: JSONObject?, prevLiveCc: String = ""): JSONObject? {
         if (fp == null) return null
-        if (geo == null) return fp
         return try {
             val copy = JSONObject(fp.toString())
-            val ip = geo.optString("ip", "").trim()
-            val liveCc = geo.optString("countryCode", "").trim().uppercase(Locale.ROOT)
-            val liveTz = geo.optString("timezone", "").trim()
-            if (ip.isNotBlank()) copy.put("ip", ip)
-            if (liveCc.isNotBlank()) {
-                lastLiveGeoCc = liveCc
-                copy.put("countryCode", liveCc)
-                copy.put("countryMode", "live")
+            if (geo != null) {
+                val ip = geo.optString("ip", "").trim()
+                val liveCc = geo.optString("countryCode", "").trim().uppercase(Locale.ROOT)
+                val liveTz = geo.optString("timezone", "").trim()
+                if (ip.isNotBlank()) copy.put("ip", ip)
+                if (liveCc.isNotBlank()) {
+                    lastLiveGeoCc = liveCc
+                    copy.put("countryCode", liveCc)
+                    copy.put("countryMode", "live")
+                }
+                if (liveTz.isNotBlank()) {
+                    copy.put("timezone", liveTz)
+                    copy.put("tz", liveTz)
+                    val off = if (geo.has("tzOff")) geo.optInt("tzOff") else (tzOffsetMinutesForId(liveTz) ?: copy.optInt("tzOff", 0))
+                    copy.put("tzOff", off)
+                }
+                val city = geo.optString("city", "").trim()
+                if (city.isNotBlank()) copy.put("city", city)
             }
-            if (liveTz.isNotBlank()) {
-                copy.put("timezone", liveTz)
-                copy.put("tz", liveTz)
-                val off = if (geo.has("tzOff")) geo.optInt("tzOff") else (tzOffsetMinutesForId(liveTz) ?: copy.optInt("tzOff", 0))
-                copy.put("tzOff", off)
-            }
-            val city = geo.optString("city", "").trim()
-            if (city.isNotBlank()) copy.put("city", city)
+            val selLang = normalizeSelectedLang(
+                copy.optString("selectedLang").ifBlank {
+                    withState(save = false) { it.optString("selectedLang", "en") }
+                }
+            )
+            val effCc = copy.optString("countryCode", prevLiveCc).trim()
+            val spec = BrowserHelpers.resolveLanguageSpec(selLang, effCc)
+            copy.put("selectedLang", selLang)
+            copy.put("langCode", spec.code)
+            copy.put("locale", spec.locale)
+            copy.put("igLang", spec.igLang)
             copy
         } catch (_: Exception) {
             fp
@@ -2261,24 +2530,40 @@ class MainActivity : ComponentActivity() {
         tabIndex: Int,
         forceDesktop: Boolean? = null,
         forcePool: String? = null,
+        forceBrowser: String? = null,
+        forceLang: String? = null,
         navigate: Boolean = false,
         redirectUrl: String = SIGNUP_URL,
         openStartPage: Boolean = true
     ) {
-        val (curDesk, curPool) = withState(save = false) {
-            it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+        val (curDesk, curPool, curBrowser, curLang) = withState(save = false) { st ->
+            Quad(
+                st.optBoolean("desktopMode", false),
+                normalizeDevicePool(st.optString("devicePool", "mix")),
+                normalizeBrowserType(st.optString("browserType", "mix")),
+                normalizeSelectedLang(st.optString("selectedLang", "en"))
+            )
         }
         val useDesktop = forceDesktop ?: curDesk
         val usePool = normalizeDevicePool(forcePool ?: curPool)
+        val useBrowser = normalizeBrowserType(forceBrowser ?: curBrowser)
+        val useLang = normalizeSelectedLang(forceLang ?: curLang)
         val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
         Thread {
             val prevLive = lastLiveGeoCc
             val geo = fetchLiveIpGeo(forceRefresh = true)
             main.post {
                 if (isFinishing || isDestroyed) return@post
-                genProfileAsync(tabIndex, forceDesktop = useDesktop, forcePool = usePool, liveGeoOverride = geo) { profile ->
+                genProfileAsync(
+                    tabIndex = tabIndex,
+                    forceDesktop = useDesktop,
+                    forcePool = usePool,
+                    forceBrowser = useBrowser,
+                    forceLang = useLang,
+                    liveGeoOverride = geo
+                ) { profile ->
                     val finalProfile = applyIpGeoToProfile(
-                        profile ?: buildFallbackFp(useDesktop, usePool),
+                        profile ?: buildFallbackFp(useDesktop, usePool, useBrowser, useLang),
                         geo,
                         prevLive
                     )
@@ -2286,9 +2571,11 @@ class MainActivity : ComponentActivity() {
                         tabs[tabIndex].fp = finalProfile
                         tabs[tabIndex].pendingFp = finalProfile
                         withState(save = true) { st ->
-                            st.put("multiLang", false)
+                            st.put("selectedLang", useLang)
+                            st.put("multiLang", useLang != "en")
                             st.put("desktopMode", useDesktop)
                             st.put("devicePool", usePool)
+                            st.put("browserType", useBrowser)
                             st.put(stateKey, finalProfile)
                             if (tabIndex == activeTabIndex) {
                                 st.put("deviceProfile", finalProfile)
@@ -2321,19 +2608,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleDesktopModeAction() {
-        val (nextDesktop, curPool) = withState(save = true) { st ->
+        val (nextDesktop, curPool, curBrowser, curLang) = withState(save = true) { st ->
             val next = !st.optBoolean("desktopMode", false)
             val pool = normalizeDevicePool(st.optString("devicePool", "mix"))
+            val br = normalizeBrowserType(st.optString("browserType", "mix"))
+            val lang = normalizeSelectedLang(st.optString("selectedLang", "en"))
             st.put("desktopMode", next)
-            st.put("multiLang", false)
+            st.put("selectedLang", lang)
+            st.put("multiLang", lang != "en")
             st.put("statusMsg", if (next) "Desktop Mode: ON" else "Desktop Mode: OFF (Mobile)")
-            next to pool
+            Quad(next, pool, br, lang)
         }
         toast(if (nextDesktop) "Desktop Mode: ON" else "Desktop Mode: OFF (Mobile)")
         rotateAndReloadTab(
             activeTabIndex,
             forceDesktop = nextDesktop,
             forcePool = curPool,
+            forceBrowser = curBrowser,
+            forceLang = curLang,
             navigate = !activeTab().isStartPage,
             redirectUrl = activeTab().currentUrl.ifBlank { SIGNUP_URL },
             openStartPage = activeTab().isStartPage
@@ -2341,16 +2633,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleDevicePoolAction() {
-        val nextPool = withState(save = true) { st ->
+        val (nextPool, curBrowser, curLang) = withState(save = true) { st ->
             val cur = normalizeDevicePool(st.optString("devicePool", "mix"))
             val next = when (cur) {
                 "mix" -> "iphone"
                 "iphone" -> "android"
                 else -> "mix"
             }
+            val br = normalizeBrowserType(st.optString("browserType", "mix"))
+            val lang = normalizeSelectedLang(st.optString("selectedLang", "en"))
             st.put("devicePool", next)
             st.put("desktopMode", false)
-            st.put("multiLang", false)
+            st.put("selectedLang", lang)
+            st.put("multiLang", lang != "en")
             st.put(
                 "statusMsg",
                 when (next) {
@@ -2359,7 +2654,7 @@ class MainActivity : ComponentActivity() {
                     else -> "Device Pool: Mix (iPhone + Android)"
                 }
             )
-            next
+            Triple(next, br, lang)
         }
         toast(
             when (nextPool) {
@@ -2372,10 +2667,133 @@ class MainActivity : ComponentActivity() {
             activeTabIndex,
             forceDesktop = false,
             forcePool = nextPool,
+            forceBrowser = curBrowser,
+            forceLang = curLang,
             navigate = !activeTab().isStartPage,
             redirectUrl = activeTab().currentUrl.ifBlank { SIGNUP_URL },
             openStartPage = activeTab().isStartPage
         )
+    }
+
+    private fun toggleBrowserTypeAction() {
+        val (nextBrowser, curDesk, curPool, curLang) = withState(save = true) { st ->
+            val cur = normalizeBrowserType(st.optString("browserType", "mix"))
+            val next = when (cur) {
+                "mix" -> "firefox"
+                "firefox" -> "chrome"
+                else -> "mix"
+            }
+            val desk = st.optBoolean("desktopMode", false)
+            val pool = normalizeDevicePool(st.optString("devicePool", "mix"))
+            val lang = normalizeSelectedLang(st.optString("selectedLang", "en"))
+            st.put("browserType", next)
+            st.put("selectedLang", lang)
+            st.put("multiLang", lang != "en")
+            st.put(
+                "statusMsg",
+                when (next) {
+                    "firefox" -> "Browser: Firefox Only"
+                    "chrome" -> "Browser: Chrome Only"
+                    else -> "Browser: Mix (Firefox + Chrome)"
+                }
+            )
+            Quad(next, desk, pool, lang)
+        }
+        toast(
+            when (nextBrowser) {
+                "firefox" -> "Browser: Firefox Only"
+                "chrome" -> "Browser: Chrome Only"
+                else -> "Browser: Mix (Firefox + Chrome)"
+            }
+        )
+        rotateAndReloadTab(
+            activeTabIndex,
+            forceDesktop = curDesk,
+            forcePool = curPool,
+            forceBrowser = nextBrowser,
+            forceLang = curLang,
+            navigate = !activeTab().isStartPage,
+            redirectUrl = activeTab().currentUrl.ifBlank { SIGNUP_URL },
+            openStartPage = activeTab().isStartPage
+        )
+    }
+
+    private fun openLanguagePickerAction() {
+        val curLang = withState(save = false) { normalizeSelectedLang(it.optString("selectedLang", "en")) }
+        BrowserHelpers.showLanguagePickerDialog(this, curLang) { chosen ->
+            withState(save = true) { st ->
+                st.put("selectedLang", chosen.code)
+                st.put("multiLang", chosen.code != "en")
+                st.put("statusMsg", "Language: ${chosen.label}")
+            }
+            var activeSpec: LangOption = chosen
+            var activeUpdatedFp: JSONObject? = null
+            for (i in 0..1) {
+                val curFp = tabs[i].fp ?: ensureInitialFp(i)
+                val cc = curFp.optString("countryCode").ifBlank { cachedIpGeo?.optString("countryCode").orEmpty() }
+                val spec = BrowserHelpers.resolveLanguageSpec(chosen.code, cc)
+                val copy = JSONObject(curFp.toString()).apply {
+                    put("selectedLang", chosen.code)
+                    put("langCode", spec.code)
+                    put("locale", spec.locale)
+                    put("igLang", spec.igLang)
+                }
+                tabs[i].fp = copy
+                tabs[i].pendingFp = copy
+                val sk = if (i == 0) "deviceProfile" else "deviceProfileTab2"
+                withState(save = true) { st ->
+                    st.put(sk, copy)
+                    if (i == activeTabIndex) st.put("deviceProfile", copy)
+                }
+                applyFpToTab(i, copy, updateEngineUa = false)
+                setIgSessionCookies(i, copy)
+                if (tabs[i].isStartPage) {
+                    loadStartPage(i)
+                }
+                if (i == activeTabIndex) {
+                    activeSpec = spec
+                    activeUpdatedFp = copy
+                }
+            }
+            val act = activeTab()
+            val wv = act.webView
+            if (!act.isStartPage && wv != null) {
+                val curUrl = act.currentUrl.ifBlank { wv.url.orEmpty() }
+                if (curUrl.startsWith("http", ignoreCase = true)) {
+                    val nextUrl = if (isIgHost(curUrl)) {
+                        try {
+                            val parsed = Uri.parse(curUrl)
+                            val host = parsed.host?.lowercase(Locale.ROOT).orEmpty()
+                            if (host == "accountscenter.instagram.com") {
+                                curUrl
+                            } else {
+                                val builder = parsed.buildUpon().clearQuery()
+                                for (name in parsed.queryParameterNames) {
+                                    if (!name.equals("hl", ignoreCase = true)) {
+                                        for (v in parsed.getQueryParameters(name)) {
+                                            builder.appendQueryParameter(name, v)
+                                        }
+                                    }
+                                }
+                                builder.appendQueryParameter("hl", activeSpec.igLang)
+                                builder.build().toString()
+                            }
+                        } catch (_: Exception) {
+                            curUrl
+                        }
+                    } else {
+                        curUrl
+                    }
+                    act.currentUrl = nextUrl
+                    if (::urlInput.isInitialized && !urlInput.hasFocus()) {
+                        urlInput.setText(nextUrl)
+                    }
+                    wv.loadUrl(nextUrl, acceptLangHeaders(activeUpdatedFp))
+                }
+            }
+            refreshUi()
+            toast("Language: ${chosen.label}")
+        }
     }
 
     private fun openDownloads() {
@@ -2573,18 +2991,24 @@ class MainActivity : ComponentActivity() {
         tabIndex: Int,
         forceDesktop: Boolean? = null,
         forcePool: String? = null,
+        forceBrowser: String? = null,
+        forceLang: String? = null,
         liveGeoOverride: JSONObject? = null,
         cb: (JSONObject?) -> Unit
     ) {
         val snap = withState(save = false) { st ->
             val useDesk = forceDesktop ?: st.optBoolean("desktopMode", false)
             val usePool = normalizeDevicePool(forcePool ?: st.optString("devicePool", "mix"))
+            val useBrowser = normalizeBrowserType(forceBrowser ?: st.optString("browserType", "mix"))
+            val useLang = normalizeSelectedLang(forceLang ?: st.optString("selectedLang", "en"))
             val senderOn = st.optBoolean("webSenderEnabled", true)
             val prev = tabs[tabIndex].fp ?: st.optJSONObject("deviceProfile")
             val exModel = prev?.optString("rawModel", "")?.ifBlank { prev.optString("model", "") }.orEmpty()
             listOf(
                 useDesk,
                 usePool,
+                useBrowser,
+                useLang,
                 senderOn,
                 prev?.optString("ua", "").orEmpty(),
                 exModel,
@@ -2593,21 +3017,25 @@ class MainActivity : ComponentActivity() {
         }
         val useDesktop = snap[0] as Boolean
         val usePool = snap[1] as String
-        val senderOn = snap[2] as Boolean
-        val excludeUa = snap[3] as String
-        val excludeModel = snap[4] as String
-        val excludeCountry = snap[5] as String
+        val useBrowser = snap[2] as String
+        val useLang = snap[3] as String
+        val senderOn = snap[4] as Boolean
+        val excludeUa = snap[5] as String
+        val excludeModel = snap[6] as String
+        val excludeCountry = snap[7] as String
         val activeGeo = liveGeoOverride ?: cachedIpGeo
         val geoLit = activeGeo?.toString() ?: "null"
         main.post {
             val wv = tabs[tabIndex].webView
             if (isFinishing || isDestroyed || !tabs[tabIndex].alive || wv == null) {
-                cb(applyIpGeoToProfile(buildFallbackFp(useDesktop, usePool), activeGeo, lastLiveGeoCc))
+                cb(applyIpGeoToProfile(buildFallbackFp(useDesktop, usePool, useBrowser, useLang), activeGeo, lastLiveGeoCc))
                 return@post
             }
             val fpDataSrc = assetSrc("ext/fp_data.js")
             val optsObj = JSONObject().apply {
-                put("multiLang", false)
+                put("multiLang", useLang != "en")
+                put("selectedLang", useLang)
+                put("browserType", useBrowser)
                 put("desktopMode", useDesktop)
                 put("devicePool", usePool)
                 put("webSenderEnabled", senderOn)
@@ -2632,7 +3060,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     null
                 }
-                cb(parsed ?: applyIpGeoToProfile(buildFallbackFp(useDesktop, usePool), activeGeo, lastLiveGeoCc))
+                cb(parsed ?: applyIpGeoToProfile(buildFallbackFp(useDesktop, usePool, useBrowser, useLang), activeGeo, lastLiveGeoCc))
             }
         }
     }
@@ -2763,7 +3191,13 @@ class MainActivity : ComponentActivity() {
             synchronized(stateLock) {
                 try {
                     val parsed = JSONObject(value)
-                    parsed.put("multiLang", false)
+                    val curBrowser = normalizeBrowserType(state.optString("browserType", "mix"))
+                    val curLang = normalizeSelectedLang(state.optString("selectedLang", "en"))
+                    val nextBrowser = if (parsed.has("browserType")) normalizeBrowserType(parsed.optString("browserType", curBrowser)) else curBrowser
+                    val nextLang = if (parsed.has("selectedLang")) normalizeSelectedLang(parsed.optString("selectedLang", curLang)) else curLang
+                    parsed.put("browserType", nextBrowser)
+                    parsed.put("selectedLang", nextLang)
+                    parsed.put("multiLang", nextLang != "en")
                     val oldProxy = state.optJSONObject("proxy")
                     if (oldProxy != null) {
                         parsed.put("proxy", oldProxy)
@@ -2843,16 +3277,23 @@ class MainActivity : ComponentActivity() {
         return try {
             when (type) {
                 "ROTATE_DEVICE_FP" -> {
-                    val (curDesk, curPool) = withState(save = false) {
-                        it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+                    val (curDesk, curPool, curBrowser, curLang) = withState(save = false) { st ->
+                        Quad(
+                            st.optBoolean("desktopMode", false),
+                            normalizeDevicePool(st.optString("devicePool", "mix")),
+                            normalizeBrowserType(st.optString("browserType", "mix")),
+                            normalizeSelectedLang(st.optString("selectedLang", "en"))
+                        )
                     }
                     val deskOn = if (msg.has("desktopMode")) msg.optBoolean("desktopMode", curDesk) else curDesk
                     val pool = normalizeDevicePool(msg.optString("devicePool", curPool))
+                    val browser = normalizeBrowserType(msg.optString("browserType", curBrowser))
+                    val lang = normalizeSelectedLang(msg.optString("selectedLang", curLang))
                     val reload = msg.optBoolean("reload", false)
                     val ua = extra.optString("ua")
                     val prevLive = lastLiveGeoCc
                     val geo = fetchLiveIpGeo(forceRefresh = true)
-                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(deskOn, pool)
+                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(deskOn, pool, browser, lang)
                     if (candidate.optString("webDeviceId").isBlank()) {
                         candidate.put("webDeviceId", UUID.randomUUID().toString().uppercase(Locale.ROOT))
                     }
@@ -2864,7 +3305,9 @@ class MainActivity : ComponentActivity() {
                     tabs[tabIndex].pendingFp = enriched
                     val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
                     withState {
-                        it.put("multiLang", false)
+                        it.put("browserType", browser)
+                        it.put("selectedLang", lang)
+                        it.put("multiLang", lang != "en")
                         it.put(stateKey, enriched)
                         if (tabIndex == activeTabIndex) it.put("deviceProfile", enriched)
                     }
@@ -2884,13 +3327,17 @@ class MainActivity : ComponentActivity() {
 
                 "SET_DESKTOP_MODE" -> {
                     val nextDesk = msg.optBoolean("desktopMode", false)
-                    val pool = normalizeDevicePool(
-                        msg.optString("devicePool", withState(save = false) { it.optString("devicePool", "mix") })
-                    )
+                    val (pool, browser, lang) = withState(save = false) { st ->
+                        Triple(
+                            normalizeDevicePool(msg.optString("devicePool", st.optString("devicePool", "mix"))),
+                            normalizeBrowserType(msg.optString("browserType", st.optString("browserType", "mix"))),
+                            normalizeSelectedLang(msg.optString("selectedLang", st.optString("selectedLang", "en")))
+                        )
+                    }
                     val prevLive = lastLiveGeoCc
                     val geo = fetchLiveIpGeo(forceRefresh = true)
                     val ua = extra.optString("ua")
-                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, pool)
+                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, pool, browser, lang)
                     val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
                     tabs[tabIndex].fp = enriched
                     tabs[tabIndex].pendingFp = enriched
@@ -2898,7 +3345,9 @@ class MainActivity : ComponentActivity() {
                     withState {
                         it.put("desktopMode", nextDesk)
                         it.put("devicePool", pool)
-                        it.put("multiLang", false)
+                        it.put("browserType", browser)
+                        it.put("selectedLang", lang)
+                        it.put("multiLang", lang != "en")
                         it.put(stateKey, enriched)
                         it.put("deviceProfile", enriched)
                     }
@@ -2909,6 +3358,7 @@ class MainActivity : ComponentActivity() {
                         put("ok", true)
                         put("desktopMode", nextDesk)
                         put("devicePool", pool)
+                        put("browserType", browser)
                         put("deviceProfile", enriched)
                     }.toString()
                 }
@@ -2916,10 +3366,14 @@ class MainActivity : ComponentActivity() {
                 "SET_DEVICE_POOL" -> {
                     val nextPool = normalizeDevicePool(msg.optString("devicePool", "mix"))
                     val nextDesk = msg.optBoolean("desktopMode", false)
+                    val (browser, lang) = withState(save = false) { st ->
+                        normalizeBrowserType(msg.optString("browserType", st.optString("browserType", "mix"))) to
+                            normalizeSelectedLang(msg.optString("selectedLang", st.optString("selectedLang", "en")))
+                    }
                     val prevLive = lastLiveGeoCc
                     val geo = fetchLiveIpGeo(forceRefresh = true)
                     val ua = extra.optString("ua")
-                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, nextPool)
+                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, nextPool, browser, lang)
                     val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
                     tabs[tabIndex].fp = enriched
                     tabs[tabIndex].pendingFp = enriched
@@ -2927,7 +3381,9 @@ class MainActivity : ComponentActivity() {
                     withState {
                         it.put("devicePool", nextPool)
                         it.put("desktopMode", nextDesk)
-                        it.put("multiLang", false)
+                        it.put("browserType", browser)
+                        it.put("selectedLang", lang)
+                        it.put("multiLang", lang != "en")
                         it.put(stateKey, enriched)
                         it.put("deviceProfile", enriched)
                     }
@@ -2938,6 +3394,39 @@ class MainActivity : ComponentActivity() {
                         put("ok", true)
                         put("devicePool", nextPool)
                         put("desktopMode", nextDesk)
+                        put("browserType", browser)
+                        put("deviceProfile", enriched)
+                    }.toString()
+                }
+
+                "SET_BROWSER_TYPE" -> {
+                    val nextBrowser = normalizeBrowserType(msg.optString("browserType", "mix"))
+                    val (curDesk, curPool, curLang) = withState(save = false) { st ->
+                        Triple(
+                            st.optBoolean("desktopMode", false),
+                            normalizeDevicePool(st.optString("devicePool", "mix")),
+                            normalizeSelectedLang(st.optString("selectedLang", "en"))
+                        )
+                    }
+                    val prevLive = lastLiveGeoCc
+                    val geo = fetchLiveIpGeo(forceRefresh = true)
+                    val ua = extra.optString("ua")
+                    val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(curDesk, curPool, nextBrowser, curLang)
+                    val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
+                    tabs[tabIndex].fp = enriched
+                    tabs[tabIndex].pendingFp = enriched
+                    val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
+                    withState {
+                        it.put("browserType", nextBrowser)
+                        it.put(stateKey, enriched)
+                        it.put("deviceProfile", enriched)
+                    }
+                    wipeTabStorageAndCookiesAsync(tabIndex, destroyFirst = true) {
+                        navigateFreshTab(tabIndex, SIGNUP_URL, recreateInstance = true, navigate = false, openStartPage = true)
+                    }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("browserType", nextBrowser)
                         put("deviceProfile", enriched)
                     }.toString()
                 }
@@ -3307,6 +3796,10 @@ class MainActivity : ComponentActivity() {
         if (fp == null) return "FP: ready"
         val isDeskFp = fp.optBoolean("isDesktop", false)
         val isIosFp = fp.optString("osFamily").equals("iOS", ignoreCase = true)
+        val isFf = fp.optString("browserBrand").equals("Firefox", ignoreCase = true) ||
+            fp.optString("ua").contains("Firefox/", ignoreCase = true) ||
+            fp.optString("ua").contains("FxiOS/", ignoreCase = true)
+        val brTag = if (isFf) "FF" else "CR"
         val devTag = if (isDeskFp) {
             fp.optString("osFamily", "Desktop")
         } else if (isIosFp) {
@@ -3318,9 +3811,10 @@ class MainActivity : ComponentActivity() {
         }
         val cc = fp.optString("countryCode").takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("countryCode").orEmpty()
         val ip = fp.optString("ip").takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("ip").orEmpty()
-        val locTag = if (cc.isNotBlank()) "EN/$cc" else "EN"
+        val igLang = fp.optString("igLang").ifBlank { "en" }.uppercase(Locale.ROOT)
+        val locTag = if (cc.isNotBlank()) "$igLang/$cc" else igLang
         val ipTag = if (ip.isNotBlank()) " · $ip" else ""
-        return "$devTag · $locTag$ipTag"
+        return "$brTag · $devTag · $locTag$ipTag"
     }
 
     private fun refreshUi() {

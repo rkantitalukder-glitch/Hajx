@@ -117,9 +117,70 @@ data class ProxySettings(
     }
 }
 
+data class LangOption(
+    val code: String,
+    val igLang: String,
+    val locale: String,
+    val shortTag: String,
+    val label: String,
+    val acceptHeader: String
+)
+
 object BrowserHelpers {
 
     const val START_PAGE_BASE_URL = "https://newtab.local/"
+
+    val LANG_OPTIONS: List<LangOption> = listOf(
+        LangOption("en", "en", "en-US", "EN", "English (EN)", "en-US,en;q=0.9"),
+        LangOption("auto", "en", "en-US", "AUTO", "Auto (Match IP Country)", "en-US,en;q=0.9"),
+        LangOption("bn", "bn", "bn-BD", "BN", "বাংলা / Bengali (BN)", "bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("hi", "hi", "hi-IN", "HI", "हिन्दी / Hindi (HI)", "hi-IN,hi;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("id", "id", "id-ID", "ID", "Bahasa Indonesia (ID)", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("es", "es", "es-ES", "ES", "Español / Spanish (ES)", "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("pt", "pt-br", "pt-BR", "PT", "Português (PT-BR)", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("fr", "fr", "fr-FR", "FR", "Français / French (FR)", "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("de", "de", "de-DE", "DE", "Deutsch / German (DE)", "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("ar", "ar", "ar-SA", "AR", "العربية / Arabic (AR)", "ar-SA,ar;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("tr", "tr", "tr-TR", "TR", "Türkçe / Turkish (TR)", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("ru", "ru", "ru-RU", "RU", "Русский / Russian (RU)", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("it", "it", "it-IT", "IT", "Italiano / Italian (IT)", "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("vi", "vi", "vi-VN", "VI", "Tiếng Việt (VI)", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("ja", "ja", "ja-JP", "JA", "日本語 / Japanese (JA)", "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7")
+    )
+
+    private val COUNTRY_AUTO_LANG = mapOf(
+        "BD" to "bn",
+        "IN" to "hi",
+        "ID" to "id",
+        "ES" to "es", "MX" to "es", "AR" to "es", "CO" to "es", "CL" to "es", "PE" to "es",
+        "BR" to "pt", "PT" to "pt",
+        "FR" to "fr", "BE" to "fr",
+        "DE" to "de", "AT" to "de", "CH" to "de",
+        "SA" to "ar", "AE" to "ar", "EG" to "ar", "MA" to "ar", "DZ" to "ar", "IQ" to "ar",
+        "TR" to "tr",
+        "RU" to "ru", "KZ" to "ru", "BY" to "ru",
+        "IT" to "it",
+        "VN" to "vi",
+        "JP" to "ja"
+    )
+
+    fun normalizeLangCode(raw: String?): String {
+        val c = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (c == "pt-br" || c == "pt_br") return "pt"
+        return if (LANG_OPTIONS.any { it.code == c }) c else "en"
+    }
+
+    fun resolveLanguageSpec(selectedLang: String?, countryCode: String?): LangOption {
+        val sel = normalizeLangCode(selectedLang)
+        val cc = countryCode?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        val effectiveCode = if (sel == "auto") COUNTRY_AUTO_LANG[cc] ?: "en" else sel
+        val base = LANG_OPTIONS.firstOrNull { it.code == effectiveCode } ?: LANG_OPTIONS.first()
+        if (base.code == "en" && (cc == "GB" || cc == "AU" || cc == "CA")) {
+            val loc = "en-$cc"
+            return base.copy(locale = loc, acceptHeader = "$loc,en;q=0.9")
+        }
+        return base
+    }
 
     fun normalizeUserUrl(rawInput: String): String? {
         val raw = rawInput.trim()
@@ -555,15 +616,92 @@ object BrowserHelpers {
         dlg.show()
     }
 
+    fun showLanguagePickerDialog(
+        ctx: Context,
+        currentCode: String,
+        onSelect: (LangOption) -> Unit
+    ) {
+        val normCurrent = normalizeLangCode(currentCode)
+        val wrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = boxBg("#0F1520", "#243044", 14f, ctx)
+            setPadding(dp(ctx, 16), dp(ctx, 16), dp(ctx, 16), dp(ctx, 12))
+        }
+        wrap.addView(TextView(ctx).apply {
+            text = "Browser & Instagram Language"
+            textSize = 16.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+        })
+        wrap.addView(TextView(ctx).apply {
+            text = "Updates navigator language, Accept-Language headers, and Instagram display language."
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(ctx, 4), 0, dp(ctx, 12))
+        })
+
+        val dlg = AlertDialog.Builder(ctx).setView(ScrollView(ctx).apply { addView(wrap) }).create()
+
+        for (opt in LANG_OPTIONS) {
+            val active = opt.code == normCurrent
+            val btn = Button(ctx).apply {
+                text = if (active) "✓  ${opt.label}" else opt.label
+                textSize = 12.5f
+                isAllCaps = false
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
+                setTypeface(if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
+                setTextColor(Color.parseColor(if (active) "#86EFAC" else "#E2E8F0"))
+                background = boxBg(
+                    if (active) "#0D2818" else "#151D2B",
+                    if (active) "#22C55E" else "#263448",
+                    8f,
+                    ctx
+                )
+                minimumHeight = dp(ctx, 42)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(ctx, 42)
+                ).apply { bottomMargin = dp(ctx, 6) }
+                setOnClickListener {
+                    dlg.dismiss()
+                    onSelect(opt)
+                }
+            }
+            wrap.addView(btn)
+        }
+
+        wrap.addView(Button(ctx).apply {
+            text = "Close"
+            textSize = 12.5f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = boxBg("#1E293B", "#334155", 8f, ctx)
+            minimumHeight = dp(ctx, 42)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(ctx, 42)
+            ).apply { topMargin = dp(ctx, 4) }
+            setOnClickListener { dlg.dismiss() }
+        })
+
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.show()
+    }
+
     fun showSheetAndToolsDialog(
         ctx: Context,
         sheetRows: JSONArray,
         desktopMode: Boolean,
         devicePool: String,
+        browserType: String,
+        selectedLang: String,
         autoMailOnRegistered: Boolean,
         fpBadge: String,
         onToggleDesktop: () -> Unit,
         onTogglePool: () -> Unit,
+        onToggleBrowser: () -> Unit,
+        onSelectLanguage: () -> Unit,
         onToggleAutoMail: () -> Unit,
         onRotateActiveFp: () -> Unit,
         onCopySingleCookie: (String) -> Unit,
@@ -634,6 +772,28 @@ object BrowserHelpers {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         })
         wrap.addView(togglesRow)
+
+        val browserLangRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(ctx, 8) }
+        }
+        val normBrowser = browserType.trim().lowercase(Locale.ROOT)
+        val (browserLabel, browserBg, browserStroke) = when (normBrowser) {
+            "firefox" -> Triple("Browser: Firefox", "#431407", "#F97316")
+            "chrome" -> Triple("Browser: Chrome", "#1E293B", "#64748B")
+            else -> Triple("Browser: Mix (FF+CR)", "#3B2F0B", "#F59E0B")
+        }
+        browserLangRow.addView(smallToggle(browserLabel, browserBg, browserStroke, onToggleBrowser))
+        val langSpec = LANG_OPTIONS.firstOrNull { it.code == normalizeLangCode(selectedLang) } ?: LANG_OPTIONS.first()
+        browserLangRow.addView(
+            smallToggle("Lang: ${langSpec.shortTag}", "#1E1B4B", "#6366F1", onSelectLanguage).apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+            }
+        )
+        wrap.addView(browserLangRow)
 
         val mailToggleBtn = Button(ctx).apply {
             text = if (autoMailOnRegistered) {
