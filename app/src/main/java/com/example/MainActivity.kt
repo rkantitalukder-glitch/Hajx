@@ -1472,6 +1472,7 @@ class MainActivity : ComponentActivity() {
         }
         BrowserHelpers.showSheetAndToolsDialog(
             ctx = this,
+            activeTabNum = activeTabIndex + 1,
             sheetRows = snap.rows,
             desktopMode = snap.desktopMode,
             devicePool = snap.devicePool,
@@ -1484,6 +1485,8 @@ class MainActivity : ComponentActivity() {
             onToggleBrowser = { toggleBrowserTypeAction() },
             onSelectLanguage = { openLanguagePickerAction() },
             onToggleAutoMail = { toggleAutoMailAction() },
+            onLoginByCookie = { openCookieLoginDialog() },
+            onLoginRowCookie = { ck -> loginWithCookieAction(activeTabIndex, ck) },
             onRotateActiveFp = {
                 toast("Rotating Tab ${activeTabIndex + 1} FP…")
                 rotateAndReloadTab(activeTabIndex, navigate = false, openStartPage = activeTab().isStartPage)
@@ -1598,6 +1601,123 @@ class MainActivity : ComponentActivity() {
         updateBottomButtonsUi()
         refreshUi()
         toast(if (next) "Auto Mail + Cookie ON (I agree এর পর অটো)" else "Auto Mail + Cookie OFF")
+    }
+
+    private fun openCookieLoginDialog() {
+        BrowserHelpers.showCookieLoginDialog(this, activeTabIndex + 1) { rawCookie ->
+            loginWithCookieAction(activeTabIndex, rawCookie)
+        }
+    }
+
+    private fun loginWithCookieAction(tabIndex: Int, rawInput: String) {
+        val parsedCookies = BrowserHelpers.parseInstagramCookies(rawInput)
+        val hasAuth = parsedCookies.any {
+            it.first.equals("sessionid", ignoreCase = true) ||
+                it.first.equals("ds_user_id", ignoreCase = true)
+        }
+        if (parsedCookies.isEmpty() || !hasAuth) {
+            toast("Valid Instagram cookie (with sessionid) required")
+            return
+        }
+
+        val dsUid = parsedCookies.firstOrNull { it.first.equals("ds_user_id", ignoreCase = true) }?.second.orEmpty()
+        withState(save = true) { st ->
+            if (dsUid.isNotBlank()) {
+                val arr = st.optJSONArray("completedDsUserIds") ?: JSONArray()
+                var exists = false
+                for (i in 0 until arr.length()) {
+                    if (arr.optString(i) == dsUid) {
+                        exists = true
+                        break
+                    }
+                }
+                if (!exists) {
+                    val trimmed = JSONArray()
+                    val start = (arr.length() - 199).coerceAtLeast(0)
+                    for (i in start until arr.length()) {
+                        trimmed.put(arr.optString(i))
+                    }
+                    trimmed.put(dsUid)
+                    st.put("completedDsUserIds", trimmed)
+                }
+            }
+            st.put("lastManualUser", "")
+            st.put("lastManualPass", "")
+            st.put("contactStageTask", "")
+            st.put("contactEmail", "")
+            st.put("contactFetchedCode", "")
+            st.put("contactEmailSubmittedAt", 0)
+            st.put("contactCodeFilledAt", 0)
+            st.put("contactAddedSeenAt", 0)
+            st.put("contactCodeScreenSince", 0)
+            st.put("emailDoneTask", "")
+            st.put("statusMsg", "Cookie Login: Tab ${tabIndex + 1}...")
+        }
+
+        toast("Cookie Login: Loading Instagram in Tab ${tabIndex + 1}…")
+        refreshUi()
+
+        wipeTabStorageAndCookiesAsync(tabIndex, destroyFirst = true) {
+            recreateTabWebViewOnUi(tabIndex)
+            val fp = applyPendingFp(tabIndex) ?: ensureInitialFp(tabIndex).also {
+                tabs[tabIndex].fp = it
+                applyFpToTab(tabIndex, it, updateEngineUa = true)
+            }
+            val cm = getCookieManagerForTab(tabIndex)
+            cm.setAcceptCookie(true)
+            tabs[tabIndex].webView?.let { wv ->
+                try {
+                    cm.setAcceptThirdPartyCookies(wv, true)
+                } catch (_: Exception) {
+                }
+            }
+            val hosts = listOf(
+                "https://www.instagram.com/",
+                "https://m.instagram.com/",
+                "https://i.instagram.com/",
+                "https://accountscenter.instagram.com/"
+            )
+            var hasCustomLang = false
+            for ((k, rawVal) in parsedCookies) {
+                if (k.equals("ig_lang", ignoreCase = true)) hasCustomLang = true
+                val cleanVal = if (k.equals("rur", ignoreCase = true)) {
+                    formatRurCookieValue(rawVal).ifBlank { rawVal }
+                } else {
+                    rawVal
+                }
+                for (h in hosts) {
+                    cm.setCookie(h, "$k=$cleanVal; Domain=.instagram.com; Path=/; Secure")
+                }
+            }
+            if (!hasCustomLang) {
+                setIgSessionCookies(tabIndex, fp)
+            }
+            try {
+                cm.flush()
+            } catch (_: Exception) {
+            }
+
+            val selLang = withState(save = false) { normalizeSelectedLang(it.optString("selectedLang", "en")) }
+            val cc = fp.optString("countryCode", "").trim()
+            val spec = BrowserHelpers.resolveLanguageSpec(selLang, cc)
+            val targetUrl = "https://www.instagram.com/?hl=${spec.igLang}"
+
+            main.postDelayed({
+                try {
+                    val wv = tabs[tabIndex].webView
+                    if (!isFinishing && !isDestroyed && tabs[tabIndex].alive && wv != null) {
+                        tabs[tabIndex].isStartPage = false
+                        tabs[tabIndex].currentUrl = targetUrl
+                        if (tabIndex == activeTabIndex && ::urlInput.isInitialized && !urlInput.hasFocus()) {
+                            urlInput.setText(targetUrl)
+                        }
+                        updateTabCardsUi()
+                        wv.loadUrl(targetUrl, acceptLangHeaders(fp))
+                    }
+                } catch (_: Exception) {
+                }
+            }, 180L)
+        }
     }
 
     private fun assetBytes(path: String): ByteArray? {

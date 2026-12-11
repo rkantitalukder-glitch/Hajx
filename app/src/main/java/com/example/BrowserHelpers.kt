@@ -145,29 +145,74 @@ object BrowserHelpers {
         LangOption("ru", "ru", "ru-RU", "RU", "Русский / Russian (RU)", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"),
         LangOption("it", "it", "it-IT", "IT", "Italiano / Italian (IT)", "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7"),
         LangOption("vi", "vi", "vi-VN", "VI", "Tiếng Việt (VI)", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"),
-        LangOption("ja", "ja", "ja-JP", "JA", "日本語 / Japanese (JA)", "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7")
+        LangOption("ja", "ja", "ja-JP", "JA", "日本語 / Japanese (JA)", "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("ko", "ko", "ko-KR", "KO", "한국어 / Korean (KO)", "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("th", "th", "th-TH", "TH", "ไทย / Thai (TH)", "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("zh", "zh-cn", "zh-CN", "ZH", "中文(简体) / Chinese Simplified (ZH)", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("zh-tw", "zh-tw", "zh-TW", "ZH-TW", "中文(繁體) / Chinese Traditional (ZH-TW)", "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("pl", "pl", "pl-PL", "PL", "Polski / Polish (PL)", "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("nl", "nl", "nl-NL", "NL", "Nederlands / Dutch (NL)", "nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("uk", "uk", "uk-UA", "UK", "Українська / Ukrainian (UK)", "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("ur", "ur", "ur-PK", "UR", "اردو / Urdu (UR)", "ur-PK,ur;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("fa", "fa", "fa-IR", "FA", "فارسی / Persian (FA)", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("ms", "ms", "ms-MY", "MS", "Bahasa Melayu / Malay (MS)", "ms-MY,ms;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("tl", "tl", "tl-PH", "TL", "Filipino / Tagalog (TL)", "tl-PH,tl;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("ro", "ro", "ro-RO", "RO", "Română / Romanian (RO)", "ro-RO,ro;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("cs", "cs", "cs-CZ", "CS", "Čeština / Czech (CS)", "cs-CZ,cs;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("hu", "hu", "hu-HU", "HU", "Magyar / Hungarian (HU)", "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("sv", "sv", "sv-SE", "SV", "Svenska / Swedish (SV)", "sv-SE,sv;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("da", "da", "da-DK", "DA", "Dansk / Danish (DA)", "da-DK,da;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("no", "nb", "nb-NO", "NO", "Norsk / Norwegian (NO)", "nb-NO,nb;q=0.9,no;q=0.8,en-US;q=0.7"),
+        LangOption("fi", "fi", "fi-FI", "FI", "Suomi / Finnish (FI)", "fi-FI,fi;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("el", "el", "el-GR", "EL", "Ελληνικά / Greek (EL)", "el-GR,el;q=0.9,en-US;q=0.8,en;q=0.7"),
+        LangOption("he", "he", "he-IL", "HE", "עברית / Hebrew (HE)", "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7")
     )
 
     private val COUNTRY_AUTO_LANG = mapOf(
         "BD" to "bn",
         "IN" to "hi",
         "ID" to "id",
-        "ES" to "es", "MX" to "es", "AR" to "es", "CO" to "es", "CL" to "es", "PE" to "es",
+        "ES" to "es", "MX" to "es", "AR" to "es", "CO" to "es", "CL" to "es", "PE" to "es", "VE" to "es", "EC" to "es",
         "BR" to "pt", "PT" to "pt",
         "FR" to "fr", "BE" to "fr",
         "DE" to "de", "AT" to "de", "CH" to "de",
-        "SA" to "ar", "AE" to "ar", "EG" to "ar", "MA" to "ar", "DZ" to "ar", "IQ" to "ar",
+        "SA" to "ar", "AE" to "ar", "EG" to "ar", "MA" to "ar", "DZ" to "ar", "IQ" to "ar", "KW" to "ar", "QA" to "ar", "JO" to "ar",
         "TR" to "tr",
         "RU" to "ru", "KZ" to "ru", "BY" to "ru",
         "IT" to "it",
         "VN" to "vi",
-        "JP" to "ja"
+        "JP" to "ja",
+        "KR" to "ko",
+        "TH" to "th",
+        "CN" to "zh",
+        "TW" to "zh-tw", "HK" to "zh-tw", "MO" to "zh-tw",
+        "PL" to "pl",
+        "NL" to "nl",
+        "UA" to "uk",
+        "PK" to "ur",
+        "IR" to "fa",
+        "MY" to "ms",
+        "PH" to "tl",
+        "RO" to "ro",
+        "CZ" to "cs",
+        "HU" to "hu",
+        "SE" to "sv",
+        "DK" to "da",
+        "NO" to "no",
+        "FI" to "fi",
+        "GR" to "el",
+        "IL" to "he"
     )
 
     fun normalizeLangCode(raw: String?): String {
         val c = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (c == "pt-br" || c == "pt_br") return "pt"
-        return if (LANG_OPTIONS.any { it.code == c }) c else "en"
+        return when (c) {
+            "pt-br", "pt_br" -> "pt"
+            "zh-cn", "zh_cn" -> "zh"
+            "zh_tw" -> "zh-tw"
+            "nb", "nb-no", "nb_no" -> "no"
+            else -> if (LANG_OPTIONS.any { it.code == c }) c else "en"
+        }
     }
 
     fun resolveLanguageSpec(selectedLang: String?, countryCode: String?): LangOption {
@@ -180,6 +225,85 @@ object BrowserHelpers {
             return base.copy(locale = loc, acceptHeader = "$loc,en;q=0.9")
         }
         return base
+    }
+
+    fun parseInstagramCookies(rawInput: String): List<Pair<String, String>> {
+        var text = rawInput.trim()
+        if (text.isEmpty()) return emptyList()
+
+        // Strip common header prefix if pasted directly
+        if (text.startsWith("cookie:", ignoreCase = true)) {
+            text = text.substringAfter(":").trim()
+        }
+
+        val map = LinkedHashMap<String, String>()
+
+        // 1. JSON array of cookie objects [{"name":"...", "value":"..."}]
+        if (text.startsWith("[")) {
+            try {
+                val arr = JSONArray(text)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val k = obj.optString("name", "").trim()
+                    val v = obj.optString("value", "").trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) {
+                        map[k] = v
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 2. TSV line exported from Sheet (pick the column containing cookies)
+        if (map.isEmpty() && text.contains('\t')) {
+            val cols = text.split('\t')
+            val ckCol = cols.firstOrNull { col ->
+                val low = col.lowercase(Locale.ROOT)
+                low.contains("sessionid=") || low.contains("ds_user_id=") || low.contains("datr=")
+            } ?: cols.lastOrNull { it.contains('=') }
+            if (!ckCol.isNullOrBlank()) {
+                text = ckCol.trim()
+            }
+        }
+
+        // 3. Semicolon / newline separated key=value pairs
+        if (map.isEmpty() && text.contains('=')) {
+            val normalized = text.replace('\r', '\n').replace("\n", ";")
+            for (part in normalized.split(';')) {
+                val p = part.trim()
+                if (p.isEmpty()) continue
+                val eq = p.indexOf('=')
+                if (eq <= 0) continue
+                val k = p.substring(0, eq).trim()
+                val v = p.substring(eq + 1).trim()
+                val lowK = k.lowercase(Locale.ROOT)
+                if (lowK in setOf("domain", "path", "expires", "max-age", "samesite", "priority")) continue
+                if (k.isNotEmpty() && v.isNotEmpty() && v != "\"\"") {
+                    map[k] = v
+                }
+            }
+        }
+
+        // 4. Raw sessionid token (e.g. "123456789%3Aabc..." or "123456789:abc...")
+        if (map.isEmpty() && !text.contains(' ') && (text.contains("%3A", ignoreCase = true) || text.contains(':'))) {
+            map["sessionid"] = text
+        }
+
+        // Auto-derive ds_user_id from sessionid prefix if omitted
+        val sid = map["sessionid"]
+        if (!sid.isNullOrBlank() && !map.containsKey("ds_user_id")) {
+            val decodedSid = try {
+                java.net.URLDecoder.decode(sid, "UTF-8")
+            } catch (_: Exception) {
+                sid
+            }
+            val prefix = decodedSid.substringBefore(':').trim()
+            if (prefix.isNotEmpty() && prefix.all { it.isDigit() }) {
+                map["ds_user_id"] = prefix
+            }
+        }
+
+        return map.entries.map { it.key to it.value }
     }
 
     fun normalizeUserUrl(rawInput: String): String? {
@@ -689,8 +813,115 @@ object BrowserHelpers {
         dlg.show()
     }
 
+    fun showCookieLoginDialog(
+        ctx: Context,
+        activeTabNum: Int,
+        onLogin: (String) -> Unit
+    ) {
+        val wrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = boxBg("#0F1520", "#243044", 14f, ctx)
+            setPadding(dp(ctx, 18), dp(ctx, 16), dp(ctx, 18), dp(ctx, 14))
+        }
+
+        wrap.addView(TextView(ctx).apply {
+            text = "Login with Cookie (Tab $activeTabNum)"
+            textSize = 16.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+        })
+
+        wrap.addView(TextView(ctx).apply {
+            text = "Paste Instagram cookie string, JSON export, Sheet TSV row, or sessionid. Tab $activeTabNum will reset with a clean session and log straight in."
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(ctx, 4), 0, dp(ctx, 12))
+        })
+
+        val cookieInput = EditText(ctx).apply {
+            hint = "datr=...; mid=...; ds_user_id=...; sessionid=...; csrftoken=..."
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = boxBg("#151D2B", "#2A374C", 8f, ctx)
+            setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+            minLines = 4
+            maxLines = 8
+            gravity = Gravity.TOP or Gravity.START
+            isSingleLine = false
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(ctx, 12) }
+        }
+        wrap.addView(cookieInput)
+
+        val dlg = AlertDialog.Builder(ctx)
+            .setView(ScrollView(ctx).apply { addView(wrap) })
+            .create()
+
+        val btnRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        btnRow.addView(Button(ctx).apply {
+            text = "Clear"
+            textSize = 12.5f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#FCA5A5"))
+            background = boxBg("#2B1218", "#7F1D1D", 8f, ctx)
+            minimumHeight = dp(ctx, 42)
+            layoutParams = LinearLayout.LayoutParams(0, dp(ctx, 42), 0.85f).apply { marginEnd = dp(ctx, 6) }
+            setOnClickListener { cookieInput.setText("") }
+        })
+        btnRow.addView(Button(ctx).apply {
+            text = "Cancel"
+            textSize = 12.5f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = boxBg("#1E293B", "#334155", 8f, ctx)
+            minimumHeight = dp(ctx, 42)
+            layoutParams = LinearLayout.LayoutParams(0, dp(ctx, 42), 0.9f).apply { marginEnd = dp(ctx, 6) }
+            setOnClickListener { dlg.dismiss() }
+        })
+        btnRow.addView(Button(ctx).apply {
+            text = "Login IG"
+            textSize = 12.5f
+            isAllCaps = false
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#052E16"))
+            background = boxBg("#22C55E", "#4ADE80", 8f, ctx)
+            minimumHeight = dp(ctx, 42)
+            layoutParams = LinearLayout.LayoutParams(0, dp(ctx, 42), 1.35f)
+            setOnClickListener {
+                val raw = cookieInput.text.toString().trim()
+                val parsed = parseInstagramCookies(raw)
+                val hasAuth = parsed.any {
+                    it.first.equals("sessionid", ignoreCase = true) ||
+                        it.first.equals("ds_user_id", ignoreCase = true)
+                }
+                if (parsed.isEmpty() || !hasAuth) {
+                    cookieInput.error = "Paste valid Instagram cookie (must include sessionid)"
+                    return@setOnClickListener
+                }
+                dlg.dismiss()
+                onLogin(raw)
+            }
+        })
+
+        wrap.addView(btnRow)
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.show()
+    }
+
     fun showSheetAndToolsDialog(
         ctx: Context,
+        activeTabNum: Int,
         sheetRows: JSONArray,
         desktopMode: Boolean,
         devicePool: String,
@@ -703,6 +934,8 @@ object BrowserHelpers {
         onToggleBrowser: () -> Unit,
         onSelectLanguage: () -> Unit,
         onToggleAutoMail: () -> Unit,
+        onLoginByCookie: () -> Unit,
+        onLoginRowCookie: (String) -> Unit,
         onRotateActiveFp: () -> Unit,
         onCopySingleCookie: (String) -> Unit,
         onCopyTsv: () -> Unit,
@@ -814,10 +1047,26 @@ object BrowserHelpers {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(ctx, 40)
-            ).apply { bottomMargin = dp(ctx, 12) }
+            ).apply { bottomMargin = dp(ctx, 8) }
             setOnClickListener { dlg.dismiss(); onToggleAutoMail() }
         }
         wrap.addView(mailToggleBtn)
+
+        val cookieLoginBtn = Button(ctx).apply {
+            text = "Login with Cookie (Tab $activeTabNum)"
+            textSize = 12f
+            isAllCaps = false
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#E0F2FE"))
+            background = boxBg("#0C4A6E", "#38BDF8", 8f, ctx)
+            minimumHeight = dp(ctx, 40)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(ctx, 40)
+            ).apply { bottomMargin = dp(ctx, 12) }
+            setOnClickListener { dlg.dismiss(); onLoginByCookie() }
+        }
+        wrap.addView(cookieLoginBtn)
 
         val listBox = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -875,6 +1124,24 @@ object BrowserHelpers {
                     }
                     setOnClickListener { onCopySingleCookie(cookie) }
                 }
+                val loginBtn = if (cookie.isNotBlank()) {
+                    Button(ctx).apply {
+                        text = "Login"
+                        textSize = 10.5f
+                        isAllCaps = false
+                        setTextColor(Color.parseColor("#DBEAFE"))
+                        background = boxBg("#1D4ED8", "#60A5FA", 6f, ctx)
+                        setPadding(dp(ctx, 8), 0, dp(ctx, 8), 0)
+                        minimumHeight = dp(ctx, 32)
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(ctx, 32)).apply {
+                            marginEnd = dp(ctx, 4)
+                        }
+                        setOnClickListener {
+                            dlg.dismiss()
+                            onLoginRowCookie(cookie)
+                        }
+                    }
+                } else null
                 val delBtn = Button(ctx).apply {
                     text = "✕"
                     textSize = 11f
@@ -890,6 +1157,7 @@ object BrowserHelpers {
                 }
                 rowView.addView(label)
                 rowView.addView(copyBtn)
+                if (loginBtn != null) rowView.addView(loginBtn)
                 rowView.addView(delBtn)
                 listBox.addView(rowView)
             }
