@@ -288,6 +288,10 @@ class MainActivity : ComponentActivity() {
         put("lastManualUser", "")
         put("lastManualPass", "")
         put("completedDsUserIds", JSONArray())
+        put("postMailActionStage", "")
+        put("postMailTaskId", "")
+        put("postMailStartedAt", 0)
+        put("postMailAddIgClickedAt", 0)
         put("statusMsg", "Ready · Manual Browser")
         put("deviceProfile", "")
         put("customProfiles", JSONArray())
@@ -1651,6 +1655,10 @@ class MainActivity : ComponentActivity() {
             st.put("contactAddedSeenAt", 0)
             st.put("contactCodeScreenSince", 0)
             st.put("emailDoneTask", "")
+            st.put("postMailActionStage", "")
+            st.put("postMailTaskId", "")
+            st.put("postMailStartedAt", 0)
+            st.put("postMailAddIgClickedAt", 0)
             st.put("statusMsg", "Cookie Login: Tab ${tabIndex + 1}...")
         }
 
@@ -2710,6 +2718,10 @@ class MainActivity : ComponentActivity() {
                             st.put("contactAddedSeenAt", 0)
                             st.put("contactCodeScreenSince", 0)
                             st.put("emailDoneTask", "")
+                            st.put("postMailActionStage", "")
+                            st.put("postMailTaskId", "")
+                            st.put("postMailStartedAt", 0)
+                            st.put("postMailAddIgClickedAt", 0)
                             st.put("statusMsg", "Tab ${tabIndex + 1} cleared & FP rotated")
                         }
                     }
