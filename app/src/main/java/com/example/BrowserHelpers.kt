@@ -465,7 +465,7 @@ object BrowserHelpers {
             setOnClickListener {
                 val quickRaw = quickPasteInput.text.toString().trim()
                 val rawHost = hostInput.text.toString().trim()
-                val parsed = if (rawHost.isEmpty() && quickRaw.isNotEmpty()) {
+                val parsed = if (quickRaw.isNotEmpty()) {
                     ProxySettings.parseQuickString(quickRaw, selectedType)
                 } else if (rawHost.contains(":")) {
                     ProxySettings.parseQuickString(rawHost, selectedType)

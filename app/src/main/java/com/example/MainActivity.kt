@@ -481,6 +481,7 @@ class MainActivity : ComponentActivity() {
         refresh.removeCallbacksAndMessages(null)
         main.removeCallbacksAndMessages(null)
         LicenseGate.detach()
+        LocalProxyRelay.stop()
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         for (i in tabs.indices) {
@@ -1102,7 +1103,7 @@ class MainActivity : ComponentActivity() {
                 realm: String
             ) {
                 val p = proxySettings
-                if (p.enabled && p.isConfigured() && p.username.isNotBlank()) {
+                if (p.enabled && p.isConfigured() && p.username.isNotBlank() && host.equals(p.host.trim(), ignoreCase = true)) {
                     val tab = tabs[tabIndex]
                     val now = System.currentTimeMillis()
                     if (tab.lastAuthHost != host || now - tab.lastAuthAt > 10000L) {
@@ -1330,7 +1331,11 @@ class MainActivity : ComponentActivity() {
                     toast(msg)
                 }
                 if (!skipGeoSync) {
-                    syncGeoAndFpsInBackground(forceRefresh = true, reloadStartPages = true)
+                    syncGeoAndFpsInBackground(
+                        forceRefresh = true,
+                        reloadStartPages = true,
+                        notifyProxyResult = notify && next.enabled && next.isConfigured()
+                    )
                 }
                 onApplied?.invoke()
             }
@@ -1340,14 +1345,17 @@ class MainActivity : ComponentActivity() {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 val pc = ProxyController.getInstance()
                 if (next.enabled && next.isConfigured()) {
-                    val scheme = if (next.normalizedType() == "SOCKS5") "socks5" else "http"
+                    val localPort = LocalProxyRelay.ensureRunning(next)
                     val cfg = ProxyConfig.Builder()
-                        .addProxyRule("$scheme://${next.host}:${next.port}")
+                        .addProxyRule("http://127.0.0.1:$localPort")
                         .build()
                     pc.setProxyOverride(cfg, proxyExecutor, doneCallback)
                     return
                 } else {
-                    pc.clearProxyOverride(proxyExecutor, doneCallback)
+                    pc.clearProxyOverride(proxyExecutor) {
+                        LocalProxyRelay.stop()
+                        doneCallback.run()
+                    }
                     return
                 }
             } else if (notify && next.enabled) {
@@ -1359,16 +1367,27 @@ class MainActivity : ComponentActivity() {
         doneCallback.run()
     }
 
-    private fun syncGeoAndFpsInBackground(forceRefresh: Boolean, reloadStartPages: Boolean) {
+    private fun syncGeoAndFpsInBackground(
+        forceRefresh: Boolean,
+        reloadStartPages: Boolean,
+        notifyProxyResult: Boolean = false
+    ) {
         Thread {
             val prevLiveCc = lastLiveGeoCc
             val geo = fetchLiveIpGeo(forceRefresh = forceRefresh)
+            val proxyActive = proxySettings.enabled && proxySettings.isConfigured()
             main.post {
                 if (isFinishing || isDestroyed) return@post
                 for (i in 0..1) {
                     val tab = tabs[i]
                     val cur = tab.fp ?: ensureInitialFp(i)
-                    val updated = applyIpGeoToProfile(cur, geo, prevLiveCc) ?: cur
+                    val updated = if (geo != null) {
+                        applyIpGeoToProfile(cur, geo, prevLiveCc) ?: cur
+                    } else if (proxyActive) {
+                        JSONObject(cur.toString()).apply { remove("ip") }
+                    } else {
+                        cur
+                    }
                     tab.fp = updated
                     tab.pendingFp = updated
                     if (i == activeTabIndex) {
@@ -1378,6 +1397,25 @@ class MainActivity : ComponentActivity() {
                     setIgSessionCookies(i, updated)
                     if (reloadStartPages && tab.isStartPage) {
                         loadStartPage(i)
+                    }
+                }
+                if (notifyProxyResult && proxyActive) {
+                    val liveIp = geo?.optString("ip", "").orEmpty()
+                    val liveCc = geo?.optString("countryCode", "").orEmpty()
+                    if (liveIp.isNotBlank()) {
+                        withState(save = true) { st ->
+                            st.put("statusMsg", "Proxy Live: $liveIp ($liveCc)")
+                        }
+                        toast("✅ Proxy Live · $liveIp ($liveCc)")
+                    } else {
+                        val relayErr = LocalProxyRelay.lastError
+                        val errHint = if (relayErr.contains("auth", true)) {
+                            "Proxy Auth Failed (check user/pass)"
+                        } else {
+                            "Proxy Check Failed (check host/port/type)"
+                        }
+                        withState(save = true) { st -> st.put("statusMsg", errHint) }
+                        toast("⚠️ $errHint")
                     }
                 }
                 refreshUi()
@@ -1964,8 +2002,8 @@ class MainActivity : ComponentActivity() {
             val p = proxySettings
             val url = URL(urlStr)
             val conn = if (useActiveProxy && p.enabled && p.isConfigured()) {
-                val pType = if (p.normalizedType() == "SOCKS5") Proxy.Type.SOCKS else Proxy.Type.HTTP
-                val javaProxy = Proxy(pType, InetSocketAddress(p.host, p.port))
+                val localPort = LocalProxyRelay.ensureRunning(p)
+                val javaProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localPort))
                 url.openConnection(javaProxy) as HttpURLConnection
             } else {
                 url.openConnection() as HttpURLConnection
@@ -1976,13 +2014,6 @@ class MainActivity : ComponentActivity() {
                 requestMethod = "GET"
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Cache-Control", "no-cache")
-                if (useActiveProxy && p.enabled && p.isConfigured() && p.normalizedType() == "HTTP" && p.username.isNotBlank()) {
-                    val token = Base64.encodeToString(
-                        "${p.username}:${p.password}".toByteArray(Charsets.UTF_8),
-                        Base64.NO_WRAP
-                    )
-                    setRequestProperty("Proxy-Authorization", "Basic $token")
-                }
             }
             if (conn.responseCode in 200..299) {
                 val txt = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -2011,7 +2042,7 @@ class MainActivity : ComponentActivity() {
             var tzOff: Int? = null
             var city = ""
             val proxyActive = proxySettings.enabled && proxySettings.isConfigured()
-            val timeout = if (proxyActive) 4500 else 2200
+            val timeout = if (proxyActive) 6500 else 2500
 
             val who = fetchJsonUrl("https://ipwho.is/", timeout, useActiveProxy = proxyActive)
             if (who != null && who.optBoolean("success", true)) {
@@ -2060,6 +2091,10 @@ class MainActivity : ComponentActivity() {
             }
 
             if (ip.isBlank() && cc.isBlank() && tz.isBlank()) {
+                if (proxyActive) {
+                    cachedIpGeo = null
+                    cachedIpGeoAt = 0L
+                }
                 return if (proxyActive) null else cachedIpGeo
             }
 
