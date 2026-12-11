@@ -2,12 +2,15 @@ package com.example
 
 import android.annotation.SuppressLint
 import android.app.DownloadManager
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -17,13 +20,18 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
+import android.text.InputType
 import android.text.TextUtils
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -34,6 +42,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebViewDatabase
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -42,9 +53,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.Profile
+import androidx.webkit.ProfileStore
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
@@ -54,7 +70,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.Authenticator
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.PasswordAuthentication
+import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
@@ -63,6 +83,7 @@ import java.util.Locale
 import java.util.Random
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
@@ -71,18 +92,46 @@ class MainActivity : ComponentActivity() {
     private val refresh = Handler(Looper.getMainLooper())
     private val rnd = Random()
 
+    private val SIGNUP_URL = "https://www.instagram.com/accounts/emailsignup/"
     private val LOGIN_URL = "https://www.instagram.com/accounts/login/"
 
+    private inner class TabSlot(val index: Int) {
+        var webView: WebView? = null
+        var alive: Boolean = false
+        var currentUrl: String = ""
+        var isStartPage: Boolean = true
+        var fp: JSONObject? = null
+        var pendingFp: JSONObject? = null
+        var authRetryCount: Int = 0
+        var lastAuthHost: String = ""
+        var lastAuthAt: Long = 0L
+    }
+
+    private val tabs = Array(2) { TabSlot(it) }
+    private var activeTabIndex = 0
+    private var multiProfileSupported = false
+
     private lateinit var rootContainer: LinearLayout
-    private lateinit var webView: WebView
+    private lateinit var webViewContainer: FrameLayout
     private lateinit var progressBar: ProgressBar
     private lateinit var statusView: TextView
-    private lateinit var desktopButton: Button
-    private lateinit var poolButton: Button
+    private lateinit var proxySetButton: Button
+    private lateinit var proxyToggleButton: Button
+    private lateinit var urlInput: EditText
+    private lateinit var goButton: Button
+    private lateinit var backNavButton: Button
+    private lateinit var fwdNavButton: Button
+    private lateinit var reloadNavButton: Button
+    private lateinit var dataButton: Button
+    private lateinit var autoMailButton: Button
+    private lateinit var sheetButton: Button
     private lateinit var copyCookieButton: Button
     private lateinit var dlButton: Button
-    private var webViewAlive = false
-    private var webViewInsertIdx = 3
+
+    private val tabCardLayouts = arrayOfNulls<LinearLayout>(2)
+    private val tabTitleViews = arrayOfNulls<TextView>(2)
+    private val tabDomainViews = arrayOfNulls<TextView>(2)
+    private val tabReloadViews = arrayOfNulls<TextView>(2)
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
@@ -93,7 +142,7 @@ class MainActivity : ComponentActivity() {
     private val stateLock = Object()
     private var state: JSONObject = defaultState()
     @Volatile
-    private var pendingFp: JSONObject? = null
+    private var proxySettings: ProxySettings = ProxySettings()
     @Volatile
     private var cachedIpGeo: JSONObject? = null
     @Volatile
@@ -110,6 +159,8 @@ class MainActivity : ComponentActivity() {
     private var realChromeVersion: String = ""
     private val ipGeoLock = Object()
     private val assetCache = HashMap<String, String>()
+
+    private val proxyExecutor: Executor by lazy { ContextCompat.getMainExecutor(this) }
 
     private val TEMP_DOMAINS = listOf(
         "mailto.plus",
@@ -140,6 +191,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun activeTab(): TabSlot = tabs[activeTabIndex.coerceIn(0, 1)]
+    private fun activeWebView(): WebView? = activeTab().webView
+
+    private fun profileNameForTab(tabIndex: Int): String = "igpro_tab_${tabIndex + 1}"
+
+    private fun getCookieManagerForTab(tabIndex: Int): CookieManager {
+        if (multiProfileSupported) {
+            try {
+                val wv = tabs[tabIndex].webView
+                if (wv != null) {
+                    return WebViewCompat.getProfile(wv).cookieManager
+                }
+                return ProfileStore.getInstance().getOrCreateProfile(profileNameForTab(tabIndex)).cookieManager
+            } catch (_: Exception) {
+            }
+        }
+        return CookieManager.getInstance()
+    }
+
+    private fun getWebStorageForTab(tabIndex: Int): WebStorage {
+        if (multiProfileSupported) {
+            try {
+                val wv = tabs[tabIndex].webView
+                if (wv != null) {
+                    return WebViewCompat.getProfile(wv).webStorage
+                }
+                return ProfileStore.getInstance().getOrCreateProfile(profileNameForTab(tabIndex)).webStorage
+            } catch (_: Exception) {
+            }
+        }
+        return WebStorage.getInstance()
+    }
+
     private fun normalizeDevicePool(raw: String?): String {
         return when (raw?.trim()?.lowercase(Locale.ROOT)) {
             "iphone" -> "iphone"
@@ -152,28 +236,51 @@ class MainActivity : ComponentActivity() {
         put("queue", JSONArray())
         put("password", "")
         put("running", false)
-        put("autoClearNext", true)
-        put("autoProfilePhoto", true)
+        put("autoClearNext", false)
+        put("autoProfilePhoto", false)
+        put("autoMailOnRegistered", true)
         put("multiLang", false)
         put("desktopMode", false)
         put("devicePool", "mix")
         put("webSenderEnabled", true)
         put("startedTaskId", "")
         put("profilePendingTask", "")
+        put("profileEditArrivedAt", 0)
+        put("notNowHandledTask", "")
+        put("profileChangeClickedTask", "")
+        put("profileChangeClickedAt", 0)
+        put("profileFileAttachedTask", "")
+        put("profileFileAttachedAt", 0)
+        put("profileStyleArrivedAt", 0)
         put("profileSaveClickedTask", "")
         put("profileSaveClickedAt", 0)
+        put("profileToastSeenAt", 0)
         put("profileDoneTask", "")
+        put("profileBeforeImgSrc", "")
+        put("profilePostSaveRecheckedTask", "")
+        put("profileSaveRetryUsedTask", "")
         put("contactStageTask", "")
         put("contactEmail", "")
+        put("contactFetchedCode", "")
+        put("contactEmailSubmittedAt", 0)
+        put("contactCodeFilledAt", 0)
+        put("contactAddedSeenAt", 0)
+        put("contactCodeScreenSince", 0)
+        put("contactResendUsedTask", "")
         put("emailDoneTask", "")
+        put("contactDialogSeenAt", 0)
         put("completedCount", 0)
         put("skippedCount", 0)
         put("lastUsername", "")
         put("lastUsernameVerifiedTask", "")
-        put("statusMsg", "Ready")
+        put("lastManualUser", "")
+        put("lastManualPass", "")
+        put("completedDsUserIds", JSONArray())
+        put("statusMsg", "Ready · Manual Browser")
         put("deviceProfile", "")
         put("customProfiles", JSONArray())
         put("sheetLines", JSONArray())
+        put("proxy", ProxySettings().toJson())
     }
 
     private fun stateFile(): File = File(filesDir, "meta_shop_pro_v8.json")
@@ -195,6 +302,9 @@ class MainActivity : ComponentActivity() {
             parsed.put("multiLang", false)
             parsed.put("devicePool", normalizeDevicePool(parsed.optString("devicePool", "mix")))
             parsed.put("webSenderEnabled", parsed.optBoolean("webSenderEnabled", true))
+            if (!parsed.has("autoMailOnRegistered")) {
+                parsed.put("autoMailOnRegistered", true)
+            }
             parsed
         } catch (_: Exception) {
             null
@@ -210,6 +320,7 @@ class MainActivity : ComponentActivity() {
             }
             if (primary != null) {
                 state = primary
+                proxySettings = ProxySettings.fromJson(primary.optJSONObject("proxy"))
                 return
             }
             val backup = try {
@@ -219,9 +330,11 @@ class MainActivity : ComponentActivity() {
             }
             if (backup != null) {
                 state = backup
+                proxySettings = ProxySettings.fromJson(backup.optJSONObject("proxy"))
                 return
             }
             state = defaultState()
+            proxySettings = ProxySettings()
         }
     }
 
@@ -259,12 +372,26 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        try {
+            System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "")
+            System.setProperty("jdk.http.auth.proxying.disabledSchemes", "")
+        } catch (_: Exception) {
+        }
+
+        installProxyAuthenticator()
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowCompat.getInsetsController(window, window.decorView)?.apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        multiProfileSupported = try {
+            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        } catch (_: Exception) {
+            false
+        }
 
         fileChooserLauncher = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
@@ -289,8 +416,9 @@ class MainActivity : ComponentActivity() {
         val backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (LicenseGate.onBack(this@MainActivity)) return
-                if (::webView.isInitialized && webView.canGoBack()) {
-                    webView.goBack()
+                val curWv = activeWebView()
+                if (curWv != null && curWv.canGoBack()) {
+                    curWv.goBack()
                     return
                 }
                 isEnabled = false
@@ -301,36 +429,47 @@ class MainActivity : ComponentActivity() {
 
         loadState()
         detectRealChromeVersion()
-        val initialFp = ensureInitialFp()
+        val initialFp0 = ensureInitialFp(0)
+        val initialFp1 = ensureInitialFp(1)
+        tabs[0].fp = initialFp0
+        tabs[1].fp = initialFp1
+
         buildUi()
         LicenseGate.attach(this)
 
-        applyFp(initialFp, updateEngineUa = true)
-        setIgSessionCookies(initialFp)
+        applyFpToTab(0, initialFp0, updateEngineUa = true)
+        applyFpToTab(1, initialFp1, updateEngineUa = true)
+        setIgSessionCookies(0, initialFp0)
+        setIgSessionCookies(1, initialFp1)
 
-        Thread {
-            val prevLiveCc = lastLiveGeoCc
-            val geo = fetchLiveIpGeo(forceRefresh = true)
-            main.post {
-                if (isFinishing || isDestroyed || !webViewAlive) return@post
-                val (deskOn, pool) = withState(save = false) {
-                    it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
-                }
-                genProfileAsync(forceDesktop = deskOn, forcePool = pool, liveGeoOverride = geo) { fresh ->
-                    val chosen = applyIpGeoToProfile(fresh ?: initialFp, geo, prevLiveCc) ?: initialFp
-                    withState(save = true) {
-                        it.put("multiLang", false)
-                        it.put("deviceProfile", chosen)
-                    }
-                    pendingFp = chosen
-                    applyFp(chosen, updateEngineUa = true)
-                    setIgSessionCookies(chosen)
-                    webView.loadUrl(LOGIN_URL, acceptLangHeaders(chosen))
-                }
+        val savedProxy = proxySettings
+        if (savedProxy.enabled && savedProxy.isConfigured()) {
+            applyProxySettings(savedProxy, notify = false, skipGeoSync = true) {
+                loadStartPage(0)
+                loadStartPage(1)
+                syncGeoAndFpsInBackground(forceRefresh = true, reloadStartPages = true)
             }
-        }.start()
+        } else {
+            loadStartPage(0)
+            loadStartPage(1)
+            syncGeoAndFpsInBackground(forceRefresh = true, reloadStartPages = true)
+        }
 
         refresh.postDelayed(refreshLoop, 850L)
+    }
+
+    private fun installProxyAuthenticator() {
+        try {
+            Authenticator.setDefault(object : Authenticator() {
+                override fun getPasswordAuthentication(): PasswordAuthentication? {
+                    if (requestorType != RequestorType.PROXY) return null
+                    val p = proxySettings
+                    if (!p.enabled || !p.isConfigured() || p.username.isBlank()) return null
+                    return PasswordAuthentication(p.username, p.password.toCharArray())
+                }
+            })
+        } catch (_: Exception) {
+        }
     }
 
     override fun onResume() {
@@ -344,39 +483,48 @@ class MainActivity : ComponentActivity() {
         LicenseGate.detach()
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
-        if (::webView.isInitialized) {
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            webView.stopLoading()
-            webView.destroy()
+        for (i in tabs.indices) {
+            destroyTabWebViewOnUi(i)
         }
         super.onDestroy()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
-    private fun btn(label: String, onClick: (View) -> Unit): Button {
+    private fun boxDrawable(fillHex: String, strokeHex: String, radiusDp: Int = 8): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            setStroke(dp(1), Color.parseColor(strokeHex))
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+    }
+
+    private fun actionBtn(
+        label: String,
+        fillHex: String = "#151E2C",
+        strokeHex: String = "#2A374C",
+        textHex: String = "#F8FAFC",
+        textSp: Float = 12f,
+        bold: Boolean = false,
+        heightDp: Int = 40,
+        radiusDp: Int = 8,
+        onClick: (View) -> Unit
+    ): Button {
         return Button(this).apply {
             text = label
-            textSize = 12f
+            textSize = textSp
             isAllCaps = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#232C38"))
-                setStroke(dp(1), Color.parseColor("#344152"))
-                cornerRadius = dp(6).toFloat()
-            }
-            setPadding(dp(10), dp(2), dp(10), dp(2))
-            minimumHeight = dp(38)
-            minHeight = dp(38)
-            minWidth = dp(48)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(38)
-            ).apply {
-                marginEnd = dp(6)
-            }
+            setTypeface(if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
+            setTextColor(Color.parseColor(textHex))
+            background = boxDrawable(fillHex, strokeHex, radiusDp)
+            setPadding(dp(10), 0, dp(10), 0)
+            minimumHeight = dp(heightDp)
+            minHeight = dp(heightDp)
+            minWidth = dp(40)
+            minimumWidth = dp(40)
+            stateListAnimator = null
             setOnClickListener(onClick)
         }
     }
@@ -384,7 +532,7 @@ class MainActivity : ComponentActivity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#101418"))
+            setBackgroundColor(Color.parseColor("#0B0F15"))
         }
         rootContainer = root
 
@@ -398,166 +546,499 @@ class MainActivity : ComponentActivity() {
             insets
         }
 
-        val topBar = LinearLayout(this).apply {
+        // 1. Header Bar: Logo + Instagram Pro + Proxy Set + Proxy ON/OFF
+        val headerBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#101418"))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setBackgroundColor(Color.parseColor("#0D121A"))
+            setPadding(dp(10), dp(7), dp(10), dp(6))
         }
 
-        topBar.addView(btn("Clear") { clearAction(false) })
-        topBar.addView(btn("Login") { clearAction(true) })
-
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        val logoImg = ImageView(this).apply {
+            setImageResource(R.drawable.ic_igpro_logo_1796907889518)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = getString(R.string.app_name)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(8).toFloat())
+                }
+            }
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                marginEnd = dp(9)
+            }
         }
-        topBar.addView(spacer)
+        headerBar.addView(logoImg)
 
-        dlButton = btn("\u2b07 0") { openDownloads() }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = 0
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
         }
-        topBar.addView(dlButton)
+        titleCol.addView(TextView(this).apply {
+            text = "Instagram Pro"
+            textSize = 15.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        titleCol.addView(TextView(this).apply {
+            text = if (multiProfileSupported) "2-Tab Isolated Browser" else "2-Tab Manual Browser"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#64748B"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        headerBar.addView(titleCol)
+
+        proxySetButton = actionBtn(
+            label = "Proxy Set",
+            fillHex = "#121B28",
+            strokeHex = "#2A374C",
+            textHex = "#E2E8F0",
+            textSp = 12f,
+            bold = true,
+            heightDp = 38,
+            radiusDp = 9
+        ) { openProxySetDialog() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(38)
+            ).apply {
+                marginEnd = dp(6)
+            }
+        }
+        headerBar.addView(proxySetButton)
+
+        proxyToggleButton = actionBtn(
+            label = "Proxy: OFF",
+            fillHex = "#1E293B",
+            strokeHex = "#334155",
+            textHex = "#CBD5E1",
+            textSp = 12f,
+            bold = true,
+            heightDp = 38,
+            radiusDp = 9
+        ) { toggleProxyLiveAction() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(38)
+            )
+        }
+        headerBar.addView(proxyToggleButton)
 
         root.addView(
-            topBar,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            headerBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
+        // 2. Live Proxy + FP + Mail Status Strip
         statusView = TextView(this).apply {
-            text = "Starting\u2026"
-            textSize = 10.5f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setBackgroundColor(Color.parseColor("#161D26"))
+            text = "● Proxy OFF · Direct · Starting…"
+            textSize = 11f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setBackgroundColor(Color.parseColor("#111722"))
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), dp(3), dp(10), dp(3))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         root.addView(
             statusView,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+
+        // 3. 2-Tab Bar (Tab 1 & Tab 2)
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0D121A"))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+        }
+
+        for (i in 0..1) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(6), dp(6), dp(6))
+                background = boxDrawable("#121924", "#1F2937", 10)
+                layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+                    if (i == 0) marginEnd = dp(6)
+                }
+                setOnClickListener { switchToTab(i) }
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(4)
+                }
+            }
+            val titleTv = TextView(this).apply {
+                text = "Tab ${i + 1}"
+                textSize = 11.5f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(Color.parseColor("#94A3B8"))
+                maxLines = 1
+            }
+            val domainTv = TextView(this).apply {
+                text = "New Tab"
+                textSize = 11f
+                setTextColor(Color.parseColor("#64748B"))
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            textCol.addView(titleTv)
+            textCol.addView(domainTv)
+            card.addView(textCol)
+
+            val tabReload = TextView(this).apply {
+                text = "↻"
+                textSize = 14f
+                gravity = Gravity.CENTER
+                contentDescription = "Reload Tab ${i + 1}"
+                setTextColor(Color.parseColor("#94A3B8"))
+                background = boxDrawable("#182232", "#263349", 7)
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+                setOnClickListener {
+                    if (activeTabIndex != i) switchToTab(i)
+                    reloadTab(i)
+                }
+            }
+            card.addView(tabReload)
+
+            tabCardLayouts[i] = card
+            tabTitleViews[i] = titleTv
+            tabDomainViews[i] = domainTv
+            tabReloadViews[i] = tabReload
+            tabBar.addView(card)
+        }
+        root.addView(
+            tabBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+
+        // 4. Address & Action Toolbar (Back, Fwd, URL Input, Go, Reload, Data)
+        val navBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#0D121A"))
+            setPadding(dp(8), dp(3), dp(8), dp(6))
+        }
+
+        backNavButton = actionBtn("◀", "#141C28", "#273346", "#E2E8F0", 13f, false, 40, 8) {
+            val wv = activeWebView()
+            if (wv != null && wv.canGoBack()) {
+                wv.goBack()
+            } else {
+                loadStartPage(activeTabIndex)
+            }
+        }.apply {
+            contentDescription = "Back"
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(40)).apply { marginEnd = dp(5) }
+        }
+        navBar.addView(backNavButton)
+
+        fwdNavButton = actionBtn("▶", "#141C28", "#273346", "#E2E8F0", 13f, false, 40, 8) {
+            val wv = activeWebView()
+            if (wv != null && wv.canGoForward()) wv.goForward()
+        }.apply {
+            contentDescription = "Forward"
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(40)).apply { marginEnd = dp(5) }
+        }
+        navBar.addView(fwdNavButton)
+
+        urlInput = EditText(this).apply {
+            hint = "Enter URL or..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = boxDrawable("#121924", "#273346", 9)
+            setPadding(dp(10), 0, dp(10), 0)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            imeOptions = EditorInfo.IME_ACTION_GO
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(5) }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                    navigateFromUrlBar()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        navBar.addView(urlInput)
+
+        goButton = actionBtn("Go", "#22C55E", "#4ADE80", "#052E16", 13f, true, 40, 9) {
+            navigateFromUrlBar()
+        }.apply {
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply {
+                marginEnd = dp(5)
+            }
+        }
+        navBar.addView(goButton)
+
+        reloadNavButton = actionBtn("↻", "#141C28", "#273346", "#E2E8F0", 15f, true, 40, 8) {
+            reloadTab(activeTabIndex)
+        }.apply {
+            contentDescription = "Reload"
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(40)).apply { marginEnd = dp(5) }
+        }
+        navBar.addView(reloadNavButton)
+
+        dataButton = actionBtn("Data", "#2C1217", "#7F1D1D", "#FCA5A5", 12.5f, true, 40, 9) {
+            openDataModal()
+        }.apply {
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40))
+        }
+        navBar.addView(dataButton)
+
+        root.addView(
+            navBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
             visibility = View.GONE
+            progressDrawable?.setTint(Color.parseColor("#22C55E"))
         }
         root.addView(
             progressBar,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(3)
-            )
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3))
         )
 
-        webView = createFreshWebViewInstance()
-        setupWebView()
-        webViewAlive = true
-        webViewInsertIdx = root.childCount
-        root.addView(webView)
+        // 5. 2-Tab Isolated WebView Container
+        webViewContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0B0F15"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        for (i in 0..1) {
+            val wv = createFreshWebViewInstance(i)
+            tabs[i].webView = wv
+            tabs[i].alive = true
+            setupWebView(i, wv)
+            wv.visibility = if (i == activeTabIndex) View.VISIBLE else View.GONE
+            webViewContainer.addView(
+                wv,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            )
+        }
+        root.addView(webViewContainer)
 
+        // 6. Compact Bottom Tool Bar (Auto Mail, Sheet, Copy Cookie, Downloads)
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#101418"))
+            setBackgroundColor(Color.parseColor("#0D121A"))
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
 
-        desktopButton = btn("Mobile") { toggleDesktopModeAction() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                marginEnd = dp(6)
-            }
+        autoMailButton = actionBtn("Auto Mail: ON", "#065F46", "#10B981", "#ECFDF5", 11.5f, true, 38, 8) {
+            toggleAutoMailAction()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1.05f).apply { marginEnd = dp(6) }
         }
-        bottomBar.addView(desktopButton)
+        bottomBar.addView(autoMailButton)
 
-        poolButton = btn("Mix") { toggleDevicePoolAction() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                marginEnd = dp(6)
-            }
+        sheetButton = actionBtn("Sheet (0)", "#172554", "#3B82F6", "#EFF6FF", 11.5f, true, 38, 8) {
+            openSheetAndToolsModal()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 0.9f).apply { marginEnd = dp(6) }
         }
-        bottomBar.addView(poolButton)
+        bottomBar.addView(sheetButton)
 
-        copyCookieButton = btn("Copy Cookie") { copyCookieAction() }.apply {
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1E3A5F"))
-                setStroke(dp(1), Color.parseColor("#3B82F6"))
-                cornerRadius = dp(6).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1.15f)
+        copyCookieButton = actionBtn("Copy Cookie", "#1E3A5F", "#38BDF8", "#F0F9FF", 11.5f, true, 38, 8) {
+            copyCookieAction()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
         }
         bottomBar.addView(copyCookieButton)
 
-        val (initDesk, initPool) = withState(save = false) {
-            it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
+        dlButton = actionBtn("⬇ 0", "#151E2C", "#2A374C", "#CBD5E1", 11.5f, false, 38, 8) {
+            openDownloads()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38))
         }
-        updateDesktopButtonUi(initDesk)
-        updatePoolButtonUi(initPool)
+        bottomBar.addView(dlButton)
 
         root.addView(
             bottomBar,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
+        updateTabCardsUi()
+        updateProxyButtonsUi()
+        updateBottomButtonsUi()
     }
 
-    private fun updateDesktopButtonUi(isDesktop: Boolean) {
-        if (!::desktopButton.isInitialized) return
-        val label = if (isDesktop) "Desk: ON" else "Mobile"
-        if (desktopButton.text.toString() != label) {
-            desktopButton.text = label
-        }
-        desktopButton.background = GradientDrawable().apply {
-            setColor(Color.parseColor(if (isDesktop) "#0284C7" else "#232C38"))
-            setStroke(dp(1), Color.parseColor(if (isDesktop) "#38BDF8" else "#344152"))
-            cornerRadius = dp(6).toFloat()
+    private fun updateProxyButtonsUi() {
+        if (!::proxyToggleButton.isInitialized) return
+        val p = proxySettings
+        val active = p.enabled && p.isConfigured()
+        proxyToggleButton.text = if (active) "Proxy: ON" else "Proxy: OFF"
+        proxyToggleButton.setTextColor(Color.parseColor(if (active) "#052E16" else "#CBD5E1"))
+        proxyToggleButton.background = boxDrawable(
+            if (active) "#22C55E" else "#1E293B",
+            if (active) "#4ADE80" else "#334155",
+            9
+        )
+        proxySetButton.text = if (p.isConfigured()) "Proxy Set" else "Proxy Set"
+        proxySetButton.background = boxDrawable(
+            if (p.isConfigured()) "#162436" else "#121B28",
+            if (p.isConfigured()) "#38BDF8" else "#2A374C",
+            9
+        )
+    }
+
+    private fun updateTabCardsUi() {
+        for (i in 0..1) {
+            val isActive = i == activeTabIndex
+            val card = tabCardLayouts[i] ?: continue
+            val titleTv = tabTitleViews[i] ?: continue
+            val domainTv = tabDomainViews[i] ?: continue
+            card.background = boxDrawable(
+                if (isActive) "#0B1E14" else "#121924",
+                if (isActive) "#22C55E" else "#1F2937",
+                10
+            )
+            titleTv.setTextColor(Color.parseColor(if (isActive) "#4ADE80" else "#94A3B8"))
+            val domainLabel = if (tabs[i].isStartPage) "New Tab" else BrowserHelpers.shortDomain(tabs[i].currentUrl)
+            domainTv.text = domainLabel
+            domainTv.setTextColor(Color.parseColor(if (isActive) "#F8FAFC" else "#64748B"))
         }
     }
 
-    private fun updatePoolButtonUi(pool: String) {
-        if (!::poolButton.isInitialized) return
-        val norm = normalizeDevicePool(pool)
-        val (label, bg, stroke) = when (norm) {
-            "iphone" -> Triple("iPhone", "#6D28D9", "#A78BFA")
-            "android" -> Triple("Android", "#15803D", "#4ADE80")
-            else -> Triple("Mix", "#0F766E", "#2DD4BF")
+    private fun updateBottomButtonsUi() {
+        val (autoMailOn, sheetCount) = withState(save = false) {
+            it.optBoolean("autoMailOnRegistered", true) to (it.optJSONArray("sheetLines")?.length() ?: 0)
         }
-        if (poolButton.text.toString() != label) {
-            poolButton.text = label
+        if (::autoMailButton.isInitialized) {
+            autoMailButton.text = if (autoMailOn) "Auto Mail: ON" else "Auto Mail: OFF"
+            autoMailButton.background = boxDrawable(
+                if (autoMailOn) "#065F46" else "#1E293B",
+                if (autoMailOn) "#10B981" else "#334155",
+                8
+            )
+            autoMailButton.setTextColor(Color.parseColor(if (autoMailOn) "#ECFDF5" else "#94A3B8"))
         }
-        poolButton.background = GradientDrawable().apply {
-            setColor(Color.parseColor(bg))
-            setStroke(dp(1), Color.parseColor(stroke))
-            cornerRadius = dp(6).toFloat()
+        if (::sheetButton.isInitialized) {
+            sheetButton.text = "Sheet ($sheetCount)"
         }
     }
 
-    private fun createFreshWebViewInstance(): WebView {
-        return WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
+    private fun switchToTab(targetIndex: Int) {
+        val idx = targetIndex.coerceIn(0, 1)
+        if (idx == activeTabIndex) {
+            updateTabCardsUi()
+            return
+        }
+        activeTabIndex = idx
+        for (i in 0..1) {
+            tabs[i].webView?.visibility = if (i == idx) View.VISIBLE else View.GONE
+        }
+        val tab = tabs[idx]
+        if (::urlInput.isInitialized) {
+            urlInput.clearFocus()
+            urlInput.setText(if (tab.isStartPage) "" else tab.currentUrl)
+        }
+        if (::progressBar.isInitialized) {
+            progressBar.visibility = View.GONE
+        }
+        updateTabCardsUi()
+        refreshUi()
+    }
+
+    private fun reloadTab(tabIndex: Int) {
+        val tab = tabs[tabIndex]
+        val wv = tab.webView ?: return
+        if (tab.isStartPage || tab.currentUrl.isBlank()) {
+            loadStartPage(tabIndex)
+        } else {
+            wv.reload()
+        }
+    }
+
+    private fun navigateFromUrlBar() {
+        val raw = urlInput.text?.toString().orEmpty()
+        urlInput.clearFocus()
+        hideKeyboard()
+        val normalized = BrowserHelpers.normalizeUserUrl(raw)
+        if (normalized == null) {
+            loadStartPage(activeTabIndex)
+            return
+        }
+        loadUrlInTab(activeTabIndex, normalized)
+    }
+
+    private fun hideKeyboard() {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(urlInput.windowToken, 0)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun loadStartPage(tabIndex: Int) {
+        val tab = tabs[tabIndex]
+        val wv = tab.webView ?: return
+        tab.isStartPage = true
+        tab.currentUrl = ""
+        val fpBadge = formatFpBadgeShort(tab.fp)
+        val html = BrowserHelpers.startPageHtml(proxySettings, tabIndex + 1, fpBadge)
+        wv.loadDataWithBaseURL(BrowserHelpers.START_PAGE_BASE_URL, html, "text/html", "UTF-8", null)
+        if (tabIndex == activeTabIndex && ::urlInput.isInitialized && !urlInput.hasFocus()) {
+            urlInput.setText("")
+        }
+        updateTabCardsUi()
+    }
+
+    private fun loadUrlInTab(tabIndex: Int, url: String) {
+        val tab = tabs[tabIndex]
+        val wv = tab.webView ?: return
+        tab.isStartPage = false
+        tab.currentUrl = url
+        val fp = tab.fp ?: ensureInitialFp(tabIndex)
+        setIgSessionCookies(tabIndex, fp)
+        wv.loadUrl(url, acceptLangHeaders(fp))
+        if (tabIndex == activeTabIndex && ::urlInput.isInitialized && !urlInput.hasFocus()) {
+            urlInput.setText(url)
+        }
+        updateTabCardsUi()
+    }
+
+    private fun createFreshWebViewInstance(tabIndex: Int): WebView {
+        val wv = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
             isFocusable = true
             isFocusableInTouchMode = true
-            setBackgroundColor(Color.parseColor("#101418"))
+            setBackgroundColor(Color.parseColor("#0B0F15"))
         }
+        if (multiProfileSupported) {
+            try {
+                WebViewCompat.setProfile(wv, profileNameForTab(tabIndex))
+            } catch (_: Exception) {
+            }
+        }
+        return wv
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
-        webView.settings.apply {
+    private fun setupWebView(tabIndex: Int, wv: WebView) {
+        wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
@@ -578,7 +1059,6 @@ class MainActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             saveFormData = false
 
-            // anti-CAPTCHA #1 (base.apk): Strip X-Requested-With header completely
             try {
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                     WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
@@ -587,74 +1067,127 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        webView.addJavascriptInterface(Bridge(), "MSPBridge")
+        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        wv.addJavascriptInterface(Bridge(tabIndex), "MSPBridge")
 
-        // anti-CAPTCHA #2: True document_start script injection before any page script executes
         try {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 val fpInject = assetSrc("ext/fp_inject.js")
                 if (fpInject.isNotEmpty()) {
-                    WebViewCompat.addDocumentStartJavaScript(webView, fpInject, setOf("*"))
+                    WebViewCompat.addDocumentStartJavaScript(wv, fpInject, setOf("*"))
                 }
             }
         } catch (_: Exception) {
         }
 
-        CookieManager.getInstance().apply {
+        getCookieManagerForTab(tabIndex).apply {
             setAcceptCookie(true)
             try {
-                setAcceptThirdPartyCookies(webView, true)
+                setAcceptThirdPartyCookies(wv, true)
             } catch (_: Exception) {
             }
         }
 
-        webView.webViewClient = object : WebViewClient() {
+        wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val scheme = request.url.scheme?.lowercase(Locale.ROOT) ?: return false
                 val allowed = setOf("http", "https", "about", "data", "blob", "javascript", "file")
                 return scheme !in allowed
             }
 
-            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-                progressBar.visibility = View.VISIBLE
-                progressBar.progress = 5
+            override fun onReceivedHttpAuthRequest(
+                view: WebView,
+                handler: HttpAuthHandler,
+                host: String,
+                realm: String
+            ) {
+                val p = proxySettings
+                if (p.enabled && p.isConfigured() && p.username.isNotBlank()) {
+                    val tab = tabs[tabIndex]
+                    val now = System.currentTimeMillis()
+                    if (tab.lastAuthHost != host || now - tab.lastAuthAt > 10000L) {
+                        tab.authRetryCount = 0
+                        tab.lastAuthHost = host
+                    }
+                    tab.lastAuthAt = now
+                    if (tab.authRetryCount < 3) {
+                        tab.authRetryCount++
+                        handler.proceed(p.username, p.password)
+                        return
+                    }
+                }
+                super.onReceivedHttpAuthRequest(view, handler, host, realm)
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                val isStart = url.isNullOrBlank() || url == "about:blank" || url.startsWith(BrowserHelpers.START_PAGE_BASE_URL)
+                val tab = tabs[tabIndex]
+                tab.isStartPage = isStart
+                if (!isStart && url != null) {
+                    tab.currentUrl = url
+                } else if (isStart) {
+                    tab.currentUrl = ""
+                }
+                if (tabIndex == activeTabIndex) {
+                    if (::progressBar.isInitialized) {
+                        progressBar.visibility = if (isStart) View.GONE else View.VISIBLE
+                        progressBar.progress = 8
+                    }
+                    if (::urlInput.isInitialized && !urlInput.hasFocus()) {
+                        urlInput.setText(if (isStart) "" else tab.currentUrl)
+                    }
+                }
+                updateTabCardsUi()
                 if (isIgHost(url)) {
-                    injectEarly(url)
+                    injectEarly(tabIndex, url)
                 }
             }
 
             override fun onPageCommitVisible(view: WebView, url: String?) {
                 super.onPageCommitVisible(view, url)
                 if (isIgHost(url)) {
-                    injectEarly(url)
+                    injectEarly(tabIndex, url)
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
-                progressBar.visibility = View.GONE
+                if (tabIndex == activeTabIndex && ::progressBar.isInitialized) {
+                    progressBar.visibility = View.GONE
+                }
                 try {
-                    CookieManager.getInstance().flush()
+                    getCookieManagerForTab(tabIndex).flush()
                 } catch (_: Exception) {
                 }
                 val targetUrl = url ?: view.url
+                val isStart = targetUrl.isNullOrBlank() || targetUrl == "about:blank" || targetUrl.startsWith(BrowserHelpers.START_PAGE_BASE_URL)
+                tabs[tabIndex].isStartPage = isStart
+                if (!isStart && !targetUrl.isNullOrBlank()) {
+                    tabs[tabIndex].currentUrl = targetUrl
+                }
+                if (tabIndex == activeTabIndex && ::urlInput.isInitialized && !urlInput.hasFocus()) {
+                    urlInput.setText(if (isStart) "" else tabs[tabIndex].currentUrl)
+                }
+                updateTabCardsUi()
                 if (isIgHost(targetUrl)) {
-                    injectEarly(targetUrl)
-                    injectIdle()
+                    injectEarly(tabIndex, targetUrl)
+                    injectIdle(tabIndex)
                 }
             }
         }
 
-        webView.webChromeClient = object : WebChromeClient() {
+        wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
-                progressBar.progress = newProgress
-                progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+                if (tabIndex == activeTabIndex && ::progressBar.isInitialized) {
+                    progressBar.progress = newProgress
+                    val show = newProgress in 1..99 && !tabs[tabIndex].isStartPage
+                    progressBar.visibility = if (show) View.VISIBLE else View.GONE
+                }
                 if (isIgHost(view.url)) {
                     if (newProgress in 10 until 100) {
-                        injectEarly(view.url)
+                        injectEarly(tabIndex, view.url)
                     }
                     if (newProgress >= 100) {
-                        injectIdle()
+                        injectIdle(tabIndex)
                     }
                 }
             }
@@ -665,18 +1198,18 @@ class MainActivity : ComponentActivity() {
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                // Keep all target="_blank" / window.open navigation inside this fresh internal WebView (never Chrome)
                 val hit = view.hitTestResult
                 val hitUrl = hit.extra
-                val langHeaders = acceptLangHeaders(withState(save = false) { it.optJSONObject("deviceProfile") })
+                val fp = tabs[tabIndex].fp ?: withState(save = false) { it.optJSONObject("deviceProfile") }
+                val langHeaders = acceptLangHeaders(fp)
                 if (!hitUrl.isNullOrBlank() && (hitUrl.startsWith("http://") || hitUrl.startsWith("https://"))) {
-                    webView.loadUrl(hitUrl, langHeaders)
+                    view.loadUrl(hitUrl, langHeaders)
                     return false
                 }
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val popupBridge = WebView(this@MainActivity).apply {
                     settings.javaScriptEnabled = true
-                    settings.userAgentString = this@MainActivity.webView.settings.userAgentString
+                    settings.userAgentString = view.settings.userAgentString
                     try {
                         if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                             WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
@@ -688,16 +1221,16 @@ class MainActivity : ComponentActivity() {
                             val target = request.url.toString()
                             val sch = request.url.scheme?.lowercase(Locale.ROOT)
                             if (sch == "http" || sch == "https") {
-                                this@MainActivity.webView.loadUrl(target, langHeaders)
+                                view.loadUrl(target, langHeaders)
                             }
                             popup.destroy()
                             return true
                         }
 
-                        override fun onPageStarted(popup: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                        override fun onPageStarted(popup: WebView, url: String?, favicon: Bitmap?) {
                             if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
                                 popup.stopLoading()
-                                this@MainActivity.webView.loadUrl(url, langHeaders)
+                                view.loadUrl(url, langHeaders)
                                 popup.destroy()
                             }
                         }
@@ -715,7 +1248,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onShowFileChooser(
-                wv: WebView,
+                wvChooser: WebView,
                 fc: ValueCallback<Array<Uri>>,
                 params: FileChooserParams
             ): Boolean {
@@ -727,24 +1260,278 @@ class MainActivity : ComponentActivity() {
                         type = "image/*"
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }
-                    val chooser = Intent.createChooser(
-                        intent,
-                        "\u09aa\u09cd\u09b0\u09cb\u09ab\u09be\u0987\u09b2 \u09ab\u099f\u09cb \u09ac\u09be\u099b\u09c1\u09a8"
-                    )
+                    val chooser = Intent.createChooser(intent, "Choose image")
                     fileChooserLauncher.launch(chooser)
                     true
                 } catch (_: Exception) {
                     filePathCallback?.onReceiveValue(null)
                     filePathCallback = null
-                    toast("\u09ab\u09be\u0987\u09b2 \u09aa\u09bf\u0995\u09be\u09b0 \u0996\u09cb\u09b2\u09be \u09af\u09be\u09df\u09a8\u09bf")
+                    toast("Could not open file picker")
                     false
                 }
             }
         }
 
-        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
-            handleDownload(url, mimeType ?: "application/octet-stream", contentDisposition ?: "")
+        wv.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            handleDownload(tabIndex, url, mimeType ?: "application/octet-stream", contentDisposition ?: "")
         }
+    }
+
+    private fun openProxySetDialog() {
+        BrowserHelpers.showProxySetDialog(
+            ctx = this,
+            current = proxySettings,
+            onSave = { next ->
+                applyProxySettings(next, notify = true)
+            },
+            onClear = {
+                applyProxySettings(ProxySettings(enabled = false), notify = true)
+            }
+        )
+    }
+
+    private fun toggleProxyLiveAction() {
+        val cur = proxySettings
+        if (!cur.enabled && !cur.isConfigured()) {
+            toast("Set proxy host & port first")
+            openProxySetDialog()
+            return
+        }
+        val next = cur.copy(enabled = !cur.enabled)
+        applyProxySettings(next, notify = true)
+    }
+
+    private fun applyProxySettings(
+        next: ProxySettings,
+        notify: Boolean = true,
+        skipGeoSync: Boolean = false,
+        onApplied: (() -> Unit)? = null
+    ) {
+        proxySettings = next
+        withState(save = true) { st ->
+            st.put("proxy", next.toJson())
+        }
+        for (t in tabs) {
+            t.authRetryCount = 0
+        }
+        updateProxyButtonsUi()
+        refreshUi()
+
+        val doneCallback = Runnable {
+            if (!isFinishing && !isDestroyed) {
+                updateProxyButtonsUi()
+                refreshUi()
+                if (notify) {
+                    val msg = if (next.enabled && next.isConfigured()) {
+                        "Proxy ON (${next.shortLabel()}) · No Reload"
+                    } else {
+                        "Proxy OFF (Direct) · No Reload"
+                    }
+                    toast(msg)
+                }
+                if (!skipGeoSync) {
+                    syncGeoAndFpsInBackground(forceRefresh = true, reloadStartPages = true)
+                }
+                onApplied?.invoke()
+            }
+        }
+
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                val pc = ProxyController.getInstance()
+                if (next.enabled && next.isConfigured()) {
+                    val scheme = if (next.normalizedType() == "SOCKS5") "socks5" else "http"
+                    val cfg = ProxyConfig.Builder()
+                        .addProxyRule("$scheme://${next.host}:${next.port}")
+                        .build()
+                    pc.setProxyOverride(cfg, proxyExecutor, doneCallback)
+                    return
+                } else {
+                    pc.clearProxyOverride(proxyExecutor, doneCallback)
+                    return
+                }
+            } else if (notify && next.enabled) {
+                toast("Device WebView does not support Proxy Override")
+            }
+        } catch (e: Exception) {
+            if (notify) toast("Proxy error: ${e.message ?: "failed"}")
+        }
+        doneCallback.run()
+    }
+
+    private fun syncGeoAndFpsInBackground(forceRefresh: Boolean, reloadStartPages: Boolean) {
+        Thread {
+            val prevLiveCc = lastLiveGeoCc
+            val geo = fetchLiveIpGeo(forceRefresh = forceRefresh)
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                for (i in 0..1) {
+                    val tab = tabs[i]
+                    val cur = tab.fp ?: ensureInitialFp(i)
+                    val updated = applyIpGeoToProfile(cur, geo, prevLiveCc) ?: cur
+                    tab.fp = updated
+                    tab.pendingFp = updated
+                    if (i == activeTabIndex) {
+                        withState(save = true) { st -> st.put("deviceProfile", updated) }
+                    }
+                    applyFpToTab(i, updated, updateEngineUa = false)
+                    setIgSessionCookies(i, updated)
+                    if (reloadStartPages && tab.isStartPage) {
+                        loadStartPage(i)
+                    }
+                }
+                refreshUi()
+            }
+        }.start()
+    }
+
+    private fun openDataModal() {
+        BrowserHelpers.showDataModal(
+            ctx = this,
+            onClearTab1 = { clearTabAndRotate(0) },
+            onClearTab2 = { clearTabAndRotate(1) },
+            onClearAllAndRotate = { clearAllTabsAndRotate() }
+        )
+    }
+
+    private fun clearTabAndRotate(tabIndex: Int) {
+        toast("Clearing Tab ${tabIndex + 1} data & rotating FP…")
+        rotateAndReloadTab(tabIndex, navigate = false, openStartPage = true)
+    }
+
+    private fun clearAllTabsAndRotate() {
+        toast("Clearing ALL tabs & rotating FP…")
+        rotateAndReloadTab(0, navigate = false, openStartPage = true)
+        rotateAndReloadTab(1, navigate = false, openStartPage = true)
+    }
+
+    private fun openSheetAndToolsModal() {
+        val (rows, deskOn, pool, autoMail) = withState(save = false) { st ->
+            val arrStr = st.optJSONArray("sheetLines")?.toString() ?: "[]"
+            Quad(
+                JSONArray(arrStr),
+                st.optBoolean("desktopMode", false),
+                normalizeDevicePool(st.optString("devicePool", "mix")),
+                st.optBoolean("autoMailOnRegistered", true)
+            )
+        }
+        BrowserHelpers.showSheetAndToolsDialog(
+            ctx = this,
+            sheetRows = rows,
+            desktopMode = deskOn,
+            devicePool = pool,
+            autoMailOnRegistered = autoMail,
+            fpBadge = formatFpBadgeShort(activeTab().fp),
+            onToggleDesktop = { toggleDesktopModeAction() },
+            onTogglePool = { toggleDevicePoolAction() },
+            onToggleAutoMail = { toggleAutoMailAction() },
+            onRotateActiveFp = {
+                toast("Rotating Tab ${activeTabIndex + 1} FP…")
+                rotateAndReloadTab(activeTabIndex, navigate = false, openStartPage = activeTab().isStartPage)
+            },
+            onCopySingleCookie = { ck ->
+                if (ck.isBlank()) {
+                    toast("No cookie saved in this row")
+                } else {
+                    copyTextToClipboard("Instagram Cookie", ck, "Cookie copied!")
+                }
+            },
+            onCopyTsv = {
+                val tsv = buildSheetTsv(rows)
+                if (tsv.isBlank()) {
+                    toast("Sheet is empty")
+                } else {
+                    copyTextToClipboard("Instagram Pro Sheet", tsv, "Sheet copied (TSV)!")
+                }
+            },
+            onExportXlsx = {
+                if (rows.length() == 0) {
+                    toast("No saved accounts to export")
+                } else {
+                    exportSheetXlsx(rows)
+                }
+            },
+            onDeleteRow = { rowIdx ->
+                withState(save = true) { st ->
+                    val arr = st.optJSONArray("sheetLines") ?: JSONArray()
+                    val rebuilt = JSONArray()
+                    for (i in 0 until arr.length()) {
+                        if (i != rowIdx) rebuilt.put(arr.get(i))
+                    }
+                    st.put("sheetLines", rebuilt)
+                }
+                updateBottomButtonsUi()
+                toast("Row removed")
+            },
+            onClearSheet = {
+                withState(save = true) { st ->
+                    st.put("sheetLines", JSONArray())
+                    st.put("completedCount", 0)
+                    st.put("completedDsUserIds", JSONArray())
+                    st.put("statusMsg", "Sheet cleared")
+                }
+                updateBottomButtonsUi()
+                refreshUi()
+                toast("Sheet cleared")
+            }
+        )
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    private fun buildSheetTsv(rows: JSONArray): String {
+        val sb = StringBuilder()
+        for (i in 0 until rows.length()) {
+            val r = rows.optJSONObject(i) ?: continue
+            val idCol = r.optString("user").ifBlank { r.optString("number") }
+            if (sb.isNotEmpty()) sb.append('\n')
+            sb.append(idCol).append('\t')
+                .append(r.optString("email")).append('\t')
+                .append(r.optString("pass")).append('\t')
+                .append(r.optString("cookie"))
+        }
+        return sb.toString()
+    }
+
+    private fun exportSheetXlsx(rows: JSONArray) {
+        Thread {
+            try {
+                val bytes = BrowserHelpers.buildXlsxBytes(rows)
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val fileName = "instagram_pro_$stamp.xlsx"
+                val saved = saveFile(bytes, fileName, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                downloadsCount++
+                lastSavedName = saved
+                main.post {
+                    if (::dlButton.isInitialized) dlButton.text = "⬇ $downloadsCount"
+                    toast("Exported: $saved")
+                }
+            } catch (e: Exception) {
+                toast("Export failed: ${e.message ?: "err"}")
+            }
+        }.start()
+    }
+
+    private fun copyTextToClipboard(label: String, text: String, successMsg: String) {
+        try {
+            val cb = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText(label, text))
+            toast(successMsg)
+        } catch (_: Exception) {
+            toast("Clipboard copy failed")
+        }
+    }
+
+    private fun toggleAutoMailAction() {
+        val next = withState(save = true) { st ->
+            val v = !st.optBoolean("autoMailOnRegistered", true)
+            st.put("autoMailOnRegistered", v)
+            st.put("statusMsg", if (v) "Auto Mail + Cookie: ON" else "Auto Mail + Cookie: OFF (Manual)")
+            v
+        }
+        updateBottomButtonsUi()
+        refreshUi()
+        toast(if (next) "Auto Mail + Cookie ON (I agree এর পর অটো)" else "Auto Mail + Cookie OFF")
     }
 
     private fun assetBytes(path: String): ByteArray? {
@@ -783,14 +1570,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun injectEarly(hintUrl: String? = null) {
+    private fun injectEarly(tabIndex: Int, hintUrl: String? = null) {
         main.post {
             try {
-                if (isFinishing || isDestroyed || !::webView.isInitialized) return@post
-                val currentUrl = webView.url
+                if (isFinishing || isDestroyed) return@post
+                val tab = tabs[tabIndex]
+                val wv = tab.webView ?: return@post
+                if (!tab.alive) return@post
+                val currentUrl = wv.url
                 val targetUrl = if (!currentUrl.isNullOrBlank() && currentUrl != "about:blank") currentUrl else hintUrl
                 if (!isIgHost(targetUrl)) return@post
-                val fp = withState(save = false) { it.optJSONObject("deviceProfile") }
+                val fp = tab.fp ?: withState(save = false) { it.optJSONObject("deviceProfile") }
                 val fpLiteral = fp?.toString() ?: "null"
                 val fpInject = assetSrc("ext/fp_inject.js")
                 if (fpInject.isEmpty()) return@post
@@ -799,17 +1589,20 @@ class MainActivity : ComponentActivity() {
                     ";if(__p&&__p.ua)sessionStorage.setItem('__msp_active_fp',JSON.stringify(__p));}catch(e){}\n" +
                     fpInject +
                     "})()"
-                webView.evaluateJavascript(js, null)
+                wv.evaluateJavascript(js, null)
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun injectIdle() {
+    private fun injectIdle(tabIndex: Int) {
         main.post {
             try {
-                if (isFinishing || isDestroyed || !::webView.isInitialized) return@post
-                val currentUrl = webView.url
+                if (isFinishing || isDestroyed) return@post
+                val tab = tabs[tabIndex]
+                val wv = tab.webView ?: return@post
+                if (!tab.alive) return@post
+                val currentUrl = wv.url
                 if (!isIgHost(currentUrl) || currentUrl == "about:blank") return@post
                 val shim = assetSrc("ext/chrome_shim.js")
                 val fpData = assetSrc("ext/fp_data.js")
@@ -818,7 +1611,7 @@ class MainActivity : ComponentActivity() {
                 if (shim.isEmpty() || content.isEmpty()) return@post
                 val js = "(function(){if(window.__mspIdle)return;window.__mspIdle=1;\n" +
                     shim + "\n" + fpData + "\n" + fpBridge + "\n" + content + "})()"
-                webView.evaluateJavascript(js, null)
+                wv.evaluateJavascript(js, null)
             } catch (_: Exception) {
             }
         }
@@ -993,11 +1786,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun ensureInitialFp(): JSONObject {
+    private fun ensureInitialFp(tabIndex: Int): JSONObject {
         val (deskOn, pool) = withState(save = false) {
             it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
         }
-        val existing = withState(save = false) { it.optJSONObject("deviceProfile") }
+        val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
+        val existing = withState(save = false) { it.optJSONObject(stateKey) }
         val poolOk = existing != null && (
             deskOn ||
                 pool == "mix" ||
@@ -1017,7 +1811,7 @@ class MainActivity : ComponentActivity() {
         withState(save = true) {
             it.put("multiLang", false)
             it.put("devicePool", pool)
-            it.put("deviceProfile", fallback)
+            it.put(stateKey, fallback)
         }
         return fallback
     }
@@ -1048,9 +1842,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setIgSessionCookies(profile: JSONObject?) {
+    private fun setIgSessionCookies(tabIndex: Int, profile: JSONObject?) {
         try {
-            val cm = CookieManager.getInstance()
+            val cm = getCookieManagerForTab(tabIndex)
             val loc = profile?.optString("locale")?.trim().orEmpty()
             val lang = if (loc.startsWith("en", ignoreCase = true)) "en" else "en"
             val hosts = listOf(
@@ -1065,50 +1859,54 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun applyPendingFp(): JSONObject? {
-        val p = pendingFp ?: run {
-            val saved = withState(save = false) { it.optJSONObject("deviceProfile") }
-            if (saved != null) {
-                applyFp(saved, updateEngineUa = true)
-                setIgSessionCookies(saved)
-            }
-            return saved
+    private fun applyPendingFp(tabIndex: Int): JSONObject? {
+        val tab = tabs[tabIndex]
+        val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
+        val p = tab.pendingFp ?: tab.fp ?: withState(save = false) { it.optJSONObject(stateKey) }
+        tab.pendingFp = null
+        if (p != null) {
+            tab.fp = p
+            applyFpToTab(tabIndex, p, updateEngineUa = true)
+            setIgSessionCookies(tabIndex, p)
         }
-        pendingFp = null
-        applyFp(p, updateEngineUa = true)
-        setIgSessionCookies(p)
         return p
     }
 
-    private fun destroyOnlyWebViewOnUi() {
-        if (isFinishing || isDestroyed || !::rootContainer.isInitialized) return
-        if (!webViewAlive || !::webView.isInitialized) return
-        webViewAlive = false
+    private fun destroyTabWebViewOnUi(tabIndex: Int) {
+        if (isFinishing || isDestroyed) return
+        val tab = tabs[tabIndex]
+        val wv = tab.webView ?: return
+        tab.alive = false
+        tab.webView = null
         try {
-            val idx = rootContainer.indexOfChild(webView)
-            if (idx >= 0) webViewInsertIdx = idx
-            webView.stopLoading()
-            webView.removeJavascriptInterface("MSPBridge")
-            webView.clearHistory()
-            webView.clearCache(true)
+            wv.stopLoading()
+            wv.removeJavascriptInterface("MSPBridge")
+            wv.clearHistory()
+            wv.clearCache(true)
             @Suppress("DEPRECATION")
-            webView.clearFormData()
-            webView.clearSslPreferences()
-            webView.removeAllViews()
-            rootContainer.removeView(webView)
-            webView.destroy()
+            wv.clearFormData()
+            wv.clearSslPreferences()
+            wv.removeAllViews()
+            if (::webViewContainer.isInitialized) {
+                webViewContainer.removeView(wv)
+            }
+            wv.destroy()
         } catch (_: Exception) {
         }
     }
 
-    private fun recreateWebViewOnUi() {
-        if (isFinishing || isDestroyed || !::rootContainer.isInitialized) return
-        if (webViewAlive) destroyOnlyWebViewOnUi()
-        val freshWv = createFreshWebViewInstance()
-        webView = freshWv
-        setupWebView()
-        webViewAlive = true
-        rootContainer.addView(freshWv, webViewInsertIdx.coerceIn(0, rootContainer.childCount))
+    private fun recreateTabWebViewOnUi(tabIndex: Int) {
+        if (isFinishing || isDestroyed || !::webViewContainer.isInitialized) return
+        destroyTabWebViewOnUi(tabIndex)
+        val freshWv = createFreshWebViewInstance(tabIndex)
+        tabs[tabIndex].webView = freshWv
+        tabs[tabIndex].alive = true
+        setupWebView(tabIndex, freshWv)
+        freshWv.visibility = if (tabIndex == activeTabIndex) View.VISIBLE else View.GONE
+        webViewContainer.addView(
+            freshWv,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
     }
 
     private fun tzOffsetMinutesForId(tzId: String?): Int? {
@@ -1161,14 +1959,30 @@ class MainActivity : ComponentActivity() {
         else -> null
     }
 
-    private fun fetchJsonUrl(urlStr: String, timeoutMs: Int = 2000): JSONObject? {
+    private fun fetchJsonUrl(urlStr: String, timeoutMs: Int = 2500, useActiveProxy: Boolean = true): JSONObject? {
         return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val p = proxySettings
+            val url = URL(urlStr)
+            val conn = if (useActiveProxy && p.enabled && p.isConfigured()) {
+                val pType = if (p.normalizedType() == "SOCKS5") Proxy.Type.SOCKS else Proxy.Type.HTTP
+                val javaProxy = Proxy(pType, InetSocketAddress(p.host, p.port))
+                url.openConnection(javaProxy) as HttpURLConnection
+            } else {
+                url.openConnection() as HttpURLConnection
+            }
+            conn.apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 requestMethod = "GET"
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Cache-Control", "no-cache")
+                if (useActiveProxy && p.enabled && p.isConfigured() && p.normalizedType() == "HTTP" && p.username.isNotBlank()) {
+                    val token = Base64.encodeToString(
+                        "${p.username}:${p.password}".toByteArray(Charsets.UTF_8),
+                        Base64.NO_WRAP
+                    )
+                    setRequestProperty("Proxy-Authorization", "Basic $token")
+                }
             }
             if (conn.responseCode in 200..299) {
                 val txt = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -1196,9 +2010,10 @@ class MainActivity : ComponentActivity() {
             var tz = ""
             var tzOff: Int? = null
             var city = ""
+            val proxyActive = proxySettings.enabled && proxySettings.isConfigured()
+            val timeout = if (proxyActive) 4500 else 2200
 
-            // 1. Primary rich geo: https://ipwho.is/
-            val who = fetchJsonUrl("https://ipwho.is/", 2000)
+            val who = fetchJsonUrl("https://ipwho.is/", timeout, useActiveProxy = proxyActive)
             if (who != null && who.optBoolean("success", true)) {
                 ip = who.optString("ip", "").trim()
                 cc = who.optString("country_code", "").trim().uppercase(Locale.ROOT)
@@ -1212,9 +2027,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // 2. Additional geo fallback: https://ipinfo.io/json
             if (ip.isBlank() || cc.isBlank() || tz.isBlank()) {
-                val info = fetchJsonUrl("https://ipinfo.io/json", 1800)
+                val info = fetchJsonUrl("https://ipinfo.io/json", timeout, useActiveProxy = proxyActive)
                 if (info != null) {
                     if (ip.isBlank()) ip = info.optString("ip", "").trim()
                     if (cc.isBlank()) cc = info.optString("country", "").trim().uppercase(Locale.ROOT)
@@ -1223,18 +2037,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // 3. Country fallback: https://api.country.is/
             if (ip.isBlank() || cc.isBlank()) {
-                val cty = fetchJsonUrl("https://api.country.is/", 1600)
+                val cty = fetchJsonUrl("https://api.country.is/", timeout, useActiveProxy = proxyActive)
                 if (cty != null) {
                     if (ip.isBlank()) ip = cty.optString("ip", "").trim()
                     if (cc.isBlank()) cc = cty.optString("country", "").trim().uppercase(Locale.ROOT)
                 }
             }
 
-            // 4. Public IP fallback: https://api.ipify.org?format=json
             if (ip.isBlank()) {
-                val ipify = fetchJsonUrl("https://api.ipify.org?format=json", 1500)
+                val ipify = fetchJsonUrl("https://api.ipify.org?format=json", timeout, useActiveProxy = proxyActive)
                 if (ipify != null) {
                     ip = ipify.optString("ip", "").trim()
                 }
@@ -1248,7 +2060,7 @@ class MainActivity : ComponentActivity() {
             }
 
             if (ip.isBlank() && cc.isBlank() && tz.isBlank()) {
-                return cachedIpGeo
+                return if (proxyActive) null else cachedIpGeo
             }
 
             val geo = JSONObject().apply {
@@ -1292,23 +2104,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun wipeStorageAndCookiesAsync(destroyFirst: Boolean = true, then: () -> Unit) {
+    private fun wipeTabStorageAndCookiesAsync(tabIndex: Int, destroyFirst: Boolean = true, then: () -> Unit) {
         runOnUi {
+            val tab = tabs[tabIndex]
             if (destroyFirst) {
-                destroyOnlyWebViewOnUi()
-            } else if (webViewAlive && ::webView.isInitialized) {
-                try {
-                    webView.stopLoading()
-                    webView.clearCache(true)
-                    webView.clearHistory()
-                    @Suppress("DEPRECATION")
-                    webView.clearFormData()
-                    webView.clearSslPreferences()
-                } catch (_: Exception) {
+                destroyTabWebViewOnUi(tabIndex)
+            } else {
+                tab.webView?.let { wv ->
+                    try {
+                        wv.stopLoading()
+                        wv.clearCache(true)
+                        wv.clearHistory()
+                        @Suppress("DEPRECATION")
+                        wv.clearFormData()
+                        wv.clearSslPreferences()
+                    } catch (_: Exception) {
+                    }
                 }
             }
             Thread {
-                try {
+                if (!multiProfileSupported) {
                     try {
                         cacheDir?.listFiles()?.forEach { f ->
                             if (f.name.contains("webview", ignoreCase = true) ||
@@ -1324,40 +2139,12 @@ class MainActivity : ComponentActivity() {
                         codeCacheDir?.listFiles()?.forEach { it.deleteRecursively() }
                     } catch (_: Exception) {
                     }
-                    try {
-                        val webDir = File(applicationInfo.dataDir, "app_webview")
-                        val subTargets = listOf(
-                            "Service Worker",
-                            "GPUCache",
-                            "Cache",
-                            "Code Cache",
-                            "Session Storage",
-                            "Local Storage",
-                            "IndexedDB",
-                            "Shared Dictionary",
-                            "WebStorage",
-                            "blob_storage",
-                            "Cookies",
-                            "Cookies-journal"
-                        )
-                        listOf(webDir, File(webDir, "Default")).forEach { baseDir ->
-                            subTargets.forEach { sub ->
-                                try {
-                                    val target = File(baseDir, sub)
-                                    if (target.exists()) target.deleteRecursively()
-                                } catch (_: Exception) {
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {
-                    }
-                } catch (_: Exception) {
                 }
                 main.post {
                     try {
                         if (isFinishing || isDestroyed) return@post
                         try {
-                            WebStorage.getInstance().deleteAllData()
+                            getWebStorageForTab(tabIndex).deleteAllData()
                         } catch (_: Exception) {
                         }
                         try {
@@ -1368,7 +2155,7 @@ class MainActivity : ComponentActivity() {
                             }
                         } catch (_: Exception) {
                         }
-                        val cm = CookieManager.getInstance()
+                        val cm = getCookieManagerForTab(tabIndex)
                         cm.removeAllCookies {
                             cm.removeSessionCookies {
                                 try {
@@ -1390,68 +2177,108 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun navigateFresh(url: String, recreateInstance: Boolean = true, navigate: Boolean = true) {
+    private fun navigateFreshTab(
+        tabIndex: Int,
+        url: String,
+        recreateInstance: Boolean = true,
+        navigate: Boolean = true,
+        openStartPage: Boolean = false
+    ) {
         main.post {
             try {
                 if (isFinishing || isDestroyed) return@post
-                if (recreateInstance || !webViewAlive) {
-                    recreateWebViewOnUi()
-                } else if (::webView.isInitialized) {
-                    webView.stopLoading()
-                    webView.loadUrl("about:blank")
+                val tab = tabs[tabIndex]
+                if (recreateInstance || !tab.alive || tab.webView == null) {
+                    recreateTabWebViewOnUi(tabIndex)
+                } else {
+                    tab.webView?.stopLoading()
+                    tab.webView?.loadUrl("about:blank")
                 }
-                val activeFp = applyPendingFp()
-                if (navigate) {
+                val activeFp = applyPendingFp(tabIndex)
+                if (openStartPage) {
+                    loadStartPage(tabIndex)
+                } else if (navigate) {
                     main.postDelayed({
                         try {
-                            if (!isFinishing && !isDestroyed && webViewAlive && ::webView.isInitialized) {
-                                setIgSessionCookies(activeFp)
-                                webView.loadUrl(url, acceptLangHeaders(activeFp))
+                            val wv = tabs[tabIndex].webView
+                            if (!isFinishing && !isDestroyed && tabs[tabIndex].alive && wv != null) {
+                                setIgSessionCookies(tabIndex, activeFp)
+                                tabs[tabIndex].isStartPage = false
+                                tabs[tabIndex].currentUrl = url
+                                wv.loadUrl(url, acceptLangHeaders(activeFp))
+                                if (tabIndex == activeTabIndex && ::urlInput.isInitialized && !urlInput.hasFocus()) {
+                                    urlInput.setText(url)
+                                }
+                                updateTabCardsUi()
                             }
                         } catch (_: Exception) {
                         }
                     }, 180L)
-                } else if (webViewAlive && ::webView.isInitialized) {
-                    webView.loadUrl("about:blank")
+                } else {
+                    loadStartPage(tabIndex)
                 }
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun rotateAndReloadFresh(
+    private fun rotateAndReloadTab(
+        tabIndex: Int,
         forceDesktop: Boolean? = null,
         forcePool: String? = null,
-        navigate: Boolean = true,
-        redirectUrl: String = LOGIN_URL
+        navigate: Boolean = false,
+        redirectUrl: String = SIGNUP_URL,
+        openStartPage: Boolean = true
     ) {
         val (curDesk, curPool) = withState(save = false) {
             it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
         }
         val useDesktop = forceDesktop ?: curDesk
         val usePool = normalizeDevicePool(forcePool ?: curPool)
+        val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
         Thread {
             val prevLive = lastLiveGeoCc
             val geo = fetchLiveIpGeo(forceRefresh = true)
             main.post {
                 if (isFinishing || isDestroyed) return@post
-                genProfileAsync(forceDesktop = useDesktop, forcePool = usePool, liveGeoOverride = geo) { profile ->
+                genProfileAsync(tabIndex, forceDesktop = useDesktop, forcePool = usePool, liveGeoOverride = geo) { profile ->
                     val finalProfile = applyIpGeoToProfile(
                         profile ?: buildFallbackFp(useDesktop, usePool),
                         geo,
                         prevLive
                     )
                     if (finalProfile != null) {
+                        tabs[tabIndex].fp = finalProfile
+                        tabs[tabIndex].pendingFp = finalProfile
                         withState(save = true) { st ->
                             st.put("multiLang", false)
                             st.put("desktopMode", useDesktop)
                             st.put("devicePool", usePool)
-                            st.put("deviceProfile", finalProfile)
+                            st.put(stateKey, finalProfile)
+                            if (tabIndex == activeTabIndex) {
+                                st.put("deviceProfile", finalProfile)
+                            }
+                            st.put("lastManualUser", "")
+                            st.put("lastManualPass", "")
+                            st.put("contactStageTask", "")
+                            st.put("contactEmail", "")
+                            st.put("contactFetchedCode", "")
+                            st.put("contactEmailSubmittedAt", 0)
+                            st.put("contactCodeFilledAt", 0)
+                            st.put("contactAddedSeenAt", 0)
+                            st.put("contactCodeScreenSince", 0)
+                            st.put("emailDoneTask", "")
+                            st.put("statusMsg", "Tab ${tabIndex + 1} cleared & FP rotated")
                         }
-                        pendingFp = finalProfile
                     }
-                    wipeStorageAndCookiesAsync(destroyFirst = true) {
-                        navigateFresh(redirectUrl, recreateInstance = true, navigate = navigate)
+                    wipeTabStorageAndCookiesAsync(tabIndex, destroyFirst = true) {
+                        navigateFreshTab(
+                            tabIndex = tabIndex,
+                            url = redirectUrl,
+                            recreateInstance = true,
+                            navigate = navigate,
+                            openStartPage = openStartPage
+                        )
                     }
                 }
             }
@@ -1464,15 +2291,18 @@ class MainActivity : ComponentActivity() {
             val pool = normalizeDevicePool(st.optString("devicePool", "mix"))
             st.put("desktopMode", next)
             st.put("multiLang", false)
-            st.put(
-                "statusMsg",
-                if (next) "Desktop Mode: ON (Loading fresh desktop...)" else "Desktop Mode: OFF (Loading fresh mobile...)"
-            )
+            st.put("statusMsg", if (next) "Desktop Mode: ON" else "Desktop Mode: OFF (Mobile)")
             next to pool
         }
-        updateDesktopButtonUi(nextDesktop)
-        toast(if (nextDesktop) "Desktop Mode: ON — নতুন সেশন খুলছে…" else "Desktop Mode: OFF — মোবাইল সেশন খুলছে…")
-        rotateAndReloadFresh(forceDesktop = nextDesktop, forcePool = curPool, navigate = true, redirectUrl = LOGIN_URL)
+        toast(if (nextDesktop) "Desktop Mode: ON" else "Desktop Mode: OFF (Mobile)")
+        rotateAndReloadTab(
+            activeTabIndex,
+            forceDesktop = nextDesktop,
+            forcePool = curPool,
+            navigate = !activeTab().isStartPage,
+            redirectUrl = activeTab().currentUrl.ifBlank { SIGNUP_URL },
+            openStartPage = activeTab().isStartPage
+        )
     }
 
     private fun toggleDevicePoolAction() {
@@ -1489,51 +2319,45 @@ class MainActivity : ComponentActivity() {
             st.put(
                 "statusMsg",
                 when (next) {
-                    "iphone" -> "Device Pool: iPhone Only (Rotating...)"
-                    "android" -> "Device Pool: Android Only (Rotating...)"
+                    "iphone" -> "Device Pool: iPhone Only"
+                    "android" -> "Device Pool: Android Only"
                     else -> "Device Pool: Mix (iPhone + Android)"
                 }
             )
             next
         }
-        updateDesktopButtonUi(false)
-        updatePoolButtonUi(nextPool)
         toast(
             when (nextPool) {
-                "iphone" -> "iPhone Only মোড — নতুন iOS ডিভাইস খুলছে…"
-                "android" -> "Android Only মোড — নতুন Android ডিভাইস খুলছে…"
-                else -> "Mix মোড (iPhone + Android) — নতুন ডিভাইস খুলছে…"
+                "iphone" -> "Device Pool: iPhone Only"
+                "android" -> "Device Pool: Android Only"
+                else -> "Device Pool: Mix (iPhone + Android)"
             }
         )
-        rotateAndReloadFresh(forceDesktop = false, forcePool = nextPool, navigate = true, redirectUrl = LOGIN_URL)
-    }
-
-    private fun clearAction(openLogin: Boolean) {
-        toast(
-            if (openLogin) {
-                "\u09b8\u09c7\u09b6\u09a8 \u0995\u09cd\u09b2\u09bf\u09df\u09be\u09b0 \u0995\u09b0\u09c7 \u09b2\u0997\u0987\u09a8 \u0996\u09c1\u09b2\u099b\u09c7\u2026"
-            } else {
-                "\u09a8\u09a4\u09c1\u09a8 WebView + \u0995\u09c1\u0995\u09bf + \u09b8\u09c7\u09b6\u09a8 + IP/FP \u09b0\u09cb\u099f\u09c7\u099f \u09b9\u099a\u09cd\u099b\u09c7\u2026"
-            }
+        rotateAndReloadTab(
+            activeTabIndex,
+            forceDesktop = false,
+            forcePool = nextPool,
+            navigate = !activeTab().isStartPage,
+            redirectUrl = activeTab().currentUrl.ifBlank { SIGNUP_URL },
+            openStartPage = activeTab().isStartPage
         )
-        rotateAndReloadFresh(forceDesktop = null, navigate = true, redirectUrl = LOGIN_URL)
     }
 
     private fun openDownloads() {
         if (lastSavedName.isNotBlank()) {
-            toast("\u09b6\u09c7\u09b7 \u09b8\u09c7\u09ad: $lastSavedName")
+            toast("Last saved: $lastSavedName")
         }
         try {
             startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
         } catch (_: Exception) {
-            toast("Downloads \u09ab\u09cb\u09b2\u09cd\u09a1\u09be\u09b0 \u0996\u09cb\u09b2\u09be \u0997\u09c7\u09b2 \u09a8\u09be")
+            toast("Could not open Downloads")
         }
     }
 
     private fun copyCookieAction() {
-        val cookies = fullCookieString()
+        val cookies = fullCookieString(activeTabIndex)
         if (cookies.isBlank()) {
-            toast("\u0995\u09cb\u09a8\u09cb IG \u0995\u09c1\u0995\u09bf \u09aa\u09be\u0993\u09df\u09be \u09af\u09be\u09df\u09a8\u09bf")
+            toast("No Instagram cookie found in Tab ${activeTabIndex + 1}")
             return
         }
         try {
@@ -1543,9 +2367,9 @@ class MainActivity : ComponentActivity() {
             val hasSession = cookies.contains("sessionid=")
             toast(
                 if (hasSession) {
-                    "IG Cookie \u0995\u09aa\u09bf \u09b9\u09df\u09c7\u099b\u09c7! ($count \u099f\u09bf \u0995\u09c1\u0995\u09bf)"
+                    "Tab ${activeTabIndex + 1} Cookie copied! ($count cookies)"
                 } else {
-                    "IG Cookie \u0995\u09aa\u09bf \u09b9\u09df\u09c7\u099b\u09c7 ($count \u099f\u09bf \u00b7 \u09b2\u0997\u0987\u09a8 \u099b\u09be\u09dc\u09be)"
+                    "Cookie copied ($count · pre-login)"
                 }
             )
             if (::copyCookieButton.isInitialized) {
@@ -1557,11 +2381,11 @@ class MainActivity : ComponentActivity() {
                 }, 1500L)
             }
         } catch (_: Exception) {
-            toast("Cookie \u0995\u09aa\u09bf \u0995\u09b0\u09be \u09af\u09be\u09df\u09a8\u09bf")
+            toast("Cookie copy failed")
         }
     }
 
-    private fun handleDownload(url: String, mimeType: String, contentDisposition: String) {
+    private fun handleDownload(tabIndex: Int, url: String, mimeType: String, contentDisposition: String) {
         if (url.startsWith("blob:")) {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val lowerMime = mimeType.lowercase(Locale.ROOT)
@@ -1582,7 +2406,7 @@ class MainActivity : ComponentActivity() {
                 "fr.onload=function(){try{var parts=String(fr.result).split(',');window.MSPBridge.saveBlobBase64(" +
                 jsQuote(fileName) + "," + jsQuote(effectiveMime) +
                 ",parts[1]||'');}catch(e){}};fr.readAsDataURL(b);}).catch(function(){});}catch(e){}})()"
-            runOnUi { webView.evaluateJavascript(script, null) }
+            runOnUi { tabs[tabIndex].webView?.evaluateJavascript(script, null) }
             return
         }
 
@@ -1598,9 +2422,9 @@ class MainActivity : ComponentActivity() {
                 }
                 val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
                 dm.enqueue(req)
-                toast("\u09a1\u09be\u0989\u09a8\u09b2\u09cb\u09a1 \u09b6\u09c1\u09b0\u09c1: $fileName")
+                toast("Downloading: $fileName")
             } catch (_: Exception) {
-                toast("\u09a1\u09be\u0989\u09a8\u09b2\u09cb\u09a1 \u09b6\u09c1\u09b0\u09c1 \u0995\u09b0\u09be \u0997\u09c7\u09b2 \u09a8\u09be")
+                toast("Download failed")
             }
         }
     }
@@ -1622,7 +2446,7 @@ class MainActivity : ComponentActivity() {
         return base + ext
     }
 
-    private fun applyFp(fp: JSONObject?, updateEngineUa: Boolean = true) {
+    private fun applyFpToTab(tabIndex: Int, fp: JSONObject?, updateEngineUa: Boolean = true) {
         val ua = fp?.optString("ua")?.takeIf { it.isNotBlank() } ?: return
         val isDesk = fp.optBoolean("isDesktop", false) || fp.optBoolean("desktopMode", false)
         val osFamily = fp.optString("osFamily", if (isDesk) "Windows" else "Android")
@@ -1646,14 +2470,16 @@ class MainActivity : ComponentActivity() {
         val fpJsonLit = fp.toString()
 
         runOnUi {
-            if (webViewAlive && ::webView.isInitialized) {
+            val tab = tabs[tabIndex]
+            val wv = tab.webView
+            if (tab.alive && wv != null) {
                 if (updateEngineUa) {
-                    webView.settings.apply {
+                    wv.settings.apply {
                         userAgentString = ua
                         useWideViewPort = true
                         loadWithOverviewMode = true
                         if (isDesk) {
-                            webView.setInitialScale(0)
+                            wv.setInitialScale(0)
                         }
                         val hasUaData = fp.optBoolean("hasUaData", !isIos)
                         try {
@@ -1701,7 +2527,7 @@ class MainActivity : ComponentActivity() {
                 }
                 try {
                     val syncJs = "(function(){try{var p=$fpJsonLit;if(p&&p.ua){try{sessionStorage.setItem('__msp_active_fp',JSON.stringify(p));}catch(e){}window.dispatchEvent(new CustomEvent('__msp_fp_sync',{detail:p}));}}catch(e){}})()"
-                    webView.evaluateJavascript(syncJs, null)
+                    wv.evaluateJavascript(syncJs, null)
                 } catch (_: Exception) {
                 }
             }
@@ -1709,6 +2535,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun genProfileAsync(
+        tabIndex: Int,
         forceDesktop: Boolean? = null,
         forcePool: String? = null,
         liveGeoOverride: JSONObject? = null,
@@ -1718,7 +2545,7 @@ class MainActivity : ComponentActivity() {
             val useDesk = forceDesktop ?: st.optBoolean("desktopMode", false)
             val usePool = normalizeDevicePool(forcePool ?: st.optString("devicePool", "mix"))
             val senderOn = st.optBoolean("webSenderEnabled", true)
-            val prev = st.optJSONObject("deviceProfile")
+            val prev = tabs[tabIndex].fp ?: st.optJSONObject("deviceProfile")
             val exModel = prev?.optString("rawModel", "")?.ifBlank { prev.optString("model", "") }.orEmpty()
             listOf(
                 useDesk,
@@ -1738,7 +2565,8 @@ class MainActivity : ComponentActivity() {
         val activeGeo = liveGeoOverride ?: cachedIpGeo
         val geoLit = activeGeo?.toString() ?: "null"
         main.post {
-            if (isFinishing || isDestroyed || !webViewAlive || !::webView.isInitialized) {
+            val wv = tabs[tabIndex].webView
+            if (isFinishing || isDestroyed || !tabs[tabIndex].alive || wv == null) {
                 cb(applyIpGeoToProfile(buildFallbackFp(useDesktop, usePool), activeGeo, lastLiveGeoCc))
                 return@post
             }
@@ -1758,7 +2586,7 @@ class MainActivity : ComponentActivity() {
                 "if(!window.MSP_FP_DATA)return null;" +
                 "var opts=" + optsObj.toString() + ";opts.ipGeo=" + geoLit + ";" +
                 "return JSON.stringify(window.MSP_FP_DATA.pickDeviceSignature(opts));}catch(e){return null}})()"
-            webView.evaluateJavascript(script) { raw ->
+            wv.evaluateJavascript(script) { raw ->
                 val unwrapped = evalUnwrap(raw)
                 val parsed = if (unwrapped.isNotBlank()) {
                     try {
@@ -1807,8 +2635,8 @@ class MainActivity : ComponentActivity() {
         return if (v.isBlank()) "" else "\"$v\""
     }
 
-    private fun fullCookieString(): String {
-        val cm = CookieManager.getInstance()
+    private fun fullCookieString(tabIndex: Int = activeTabIndex): String {
+        val cm = getCookieManagerForTab(tabIndex)
         cm.flush()
         val hosts = listOf(
             "https://accountscenter.instagram.com",
@@ -1844,10 +2672,11 @@ class MainActivity : ComponentActivity() {
         return ordered.joinToString("; ")
     }
 
-    inner class Bridge {
+    inner class Bridge(private val tabIndex: Int) {
         @JavascriptInterface
         fun getActiveFpJson(): String {
-            val fp = pendingFp ?: withState(save = false) { it.optJSONObject("deviceProfile") }
+            val tab = tabs[tabIndex]
+            val fp = tab.pendingFp ?: tab.fp ?: withState(save = false) { it.optJSONObject("deviceProfile") }
             return fp?.toString() ?: ""
         }
 
@@ -1900,14 +2729,20 @@ class MainActivity : ComponentActivity() {
                 try {
                     val parsed = JSONObject(value)
                     parsed.put("multiLang", false)
-                    val oldQ = state.optJSONArray("queue")
-                    val newQ = parsed.optJSONArray("queue")
-                    val status = parsed.optString("statusMsg", "")
-                    if (oldQ != null && oldQ.length() > 1 && (newQ == null || newQ.length() == 0) && status != "List cleared") {
-                        parsed.put("queue", oldQ)
+                    val oldProxy = state.optJSONObject("proxy")
+                    if (oldProxy != null) {
+                        parsed.put("proxy", oldProxy)
+                    }
+                    if (state.has("autoMailOnRegistered")) {
+                        parsed.put("autoMailOnRegistered", state.optBoolean("autoMailOnRegistered", true))
+                    }
+                    val oldTab2Profile = state.optJSONObject("deviceProfileTab2")
+                    if (oldTab2Profile != null && !parsed.has("deviceProfileTab2")) {
+                        parsed.put("deviceProfileTab2", oldTab2Profile)
                     }
                     val oldSheet = state.optJSONArray("sheetLines")
                     val newSheet = parsed.optJSONArray("sheetLines")
+                    val status = parsed.optString("statusMsg", "")
                     if (oldSheet != null && oldSheet.length() > 0 && (newSheet == null || newSheet.length() == 0) && status != "Sheet cleared") {
                         parsed.put("sheetLines", oldSheet)
                     }
@@ -1915,6 +2750,10 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {
                 }
                 persistState()
+            }
+            main.post {
+                updateBottomButtonsUi()
+                refreshUi()
             }
             return "ok"
         }
@@ -1939,9 +2778,9 @@ class MainActivity : ComponentActivity() {
                 lastSavedName = savedName
                 main.post {
                     if (::dlButton.isInitialized) {
-                        dlButton.text = "\u2b07 $downloadsCount"
+                        dlButton.text = "⬇ $downloadsCount"
                     }
-                    toast("\u09b8\u09c7\u09ad \u09b9\u09df\u09c7\u099b\u09c7: $savedName")
+                    toast("Saved: $savedName")
                 }
                 "ok:$savedName"
             } catch (e: Exception) {
@@ -1961,11 +2800,11 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {
                 JSONObject()
             }
-            return handleBgMessage(type, msg, extra)
+            return handleBgMessage(tabIndex, type, msg, extra)
         }
     }
 
-    private fun handleBgMessage(type: String, msg: JSONObject, extra: JSONObject): String {
+    private fun handleBgMessage(tabIndex: Int, type: String, msg: JSONObject, extra: JSONObject): String {
         return try {
             when (type) {
                 "ROTATE_DEVICE_FP" -> {
@@ -1986,18 +2825,21 @@ class MainActivity : ComponentActivity() {
                         candidate.put("deviceGuid", UUID.randomUUID().toString().lowercase(Locale.ROOT))
                     }
                     val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
+                    tabs[tabIndex].fp = enriched
+                    tabs[tabIndex].pendingFp = enriched
+                    val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
                     withState {
                         it.put("multiLang", false)
-                        it.put("deviceProfile", enriched)
+                        it.put(stateKey, enriched)
+                        if (tabIndex == activeTabIndex) it.put("deviceProfile", enriched)
                     }
-                    pendingFp = enriched
                     if (reload) {
-                        wipeStorageAndCookiesAsync(destroyFirst = true) {
-                            navigateFresh(LOGIN_URL, recreateInstance = true, navigate = true)
+                        wipeTabStorageAndCookiesAsync(tabIndex, destroyFirst = true) {
+                            navigateFreshTab(tabIndex, SIGNUP_URL, recreateInstance = true, navigate = false, openStartPage = true)
                         }
                     } else {
-                        applyFp(enriched, updateEngineUa = false)
-                        setIgSessionCookies(enriched)
+                        applyFpToTab(tabIndex, enriched, updateEngineUa = false)
+                        setIgSessionCookies(tabIndex, enriched)
                     }
                     JSONObject().apply {
                         put("ok", true)
@@ -2010,25 +2852,23 @@ class MainActivity : ComponentActivity() {
                     val pool = normalizeDevicePool(
                         msg.optString("devicePool", withState(save = false) { it.optString("devicePool", "mix") })
                     )
-                    val navigate = msg.optBoolean("navigate", true)
                     val prevLive = lastLiveGeoCc
                     val geo = fetchLiveIpGeo(forceRefresh = true)
                     val ua = extra.optString("ua")
                     val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, pool)
                     val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
+                    tabs[tabIndex].fp = enriched
+                    tabs[tabIndex].pendingFp = enriched
+                    val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
                     withState {
                         it.put("desktopMode", nextDesk)
                         it.put("devicePool", pool)
                         it.put("multiLang", false)
+                        it.put(stateKey, enriched)
                         it.put("deviceProfile", enriched)
                     }
-                    pendingFp = enriched
-                    main.post {
-                        updateDesktopButtonUi(nextDesk)
-                        updatePoolButtonUi(pool)
-                    }
-                    wipeStorageAndCookiesAsync(destroyFirst = true) {
-                        navigateFresh(LOGIN_URL, recreateInstance = true, navigate = navigate)
+                    wipeTabStorageAndCookiesAsync(tabIndex, destroyFirst = true) {
+                        navigateFreshTab(tabIndex, SIGNUP_URL, recreateInstance = true, navigate = false, openStartPage = true)
                     }
                     JSONObject().apply {
                         put("ok", true)
@@ -2041,25 +2881,23 @@ class MainActivity : ComponentActivity() {
                 "SET_DEVICE_POOL" -> {
                     val nextPool = normalizeDevicePool(msg.optString("devicePool", "mix"))
                     val nextDesk = msg.optBoolean("desktopMode", false)
-                    val navigate = msg.optBoolean("navigate", true)
                     val prevLive = lastLiveGeoCc
                     val geo = fetchLiveIpGeo(forceRefresh = true)
                     val ua = extra.optString("ua")
                     val candidate = if (ua.isNotBlank()) extra else buildFallbackFp(nextDesk, nextPool)
                     val enriched = applyIpGeoToProfile(candidate, geo, prevLive) ?: candidate
+                    tabs[tabIndex].fp = enriched
+                    tabs[tabIndex].pendingFp = enriched
+                    val stateKey = if (tabIndex == 0) "deviceProfile" else "deviceProfileTab2"
                     withState {
                         it.put("devicePool", nextPool)
                         it.put("desktopMode", nextDesk)
                         it.put("multiLang", false)
+                        it.put(stateKey, enriched)
                         it.put("deviceProfile", enriched)
                     }
-                    pendingFp = enriched
-                    main.post {
-                        updateDesktopButtonUi(nextDesk)
-                        updatePoolButtonUi(nextPool)
-                    }
-                    wipeStorageAndCookiesAsync(destroyFirst = true) {
-                        navigateFresh(LOGIN_URL, recreateInstance = true, navigate = navigate)
+                    wipeTabStorageAndCookiesAsync(tabIndex, destroyFirst = true) {
+                        navigateFreshTab(tabIndex, SIGNUP_URL, recreateInstance = true, navigate = false, openStartPage = true)
                     }
                     JSONObject().apply {
                         put("ok", true)
@@ -2073,16 +2911,17 @@ class MainActivity : ComponentActivity() {
                     val enabled = msg.optBoolean("webSenderEnabled", true)
                     val updatedFp = withState { st ->
                         st.put("webSenderEnabled", enabled)
-                        val curFp = st.optJSONObject("deviceProfile")
+                        val curFp = tabs[tabIndex].fp ?: st.optJSONObject("deviceProfile")
                         if (curFp != null) {
                             curFp.put("webSenderEnabled", enabled)
+                            tabs[tabIndex].fp = curFp
                             st.put("deviceProfile", curFp)
                         }
                         curFp
                     }
                     if (updatedFp != null) {
-                        pendingFp = updatedFp
-                        applyFp(updatedFp, updateEngineUa = false)
+                        tabs[tabIndex].pendingFp = updatedFp
+                        applyFpToTab(tabIndex, updatedFp, updateEngineUa = false)
                     }
                     main.post { refreshUi() }
                     JSONObject().apply {
@@ -2106,76 +2945,40 @@ class MainActivity : ComponentActivity() {
                 "PICK_RANDOM_PROFILE_PIC" -> pickRandomPhoto().toString()
 
                 "GET_FULL_COOKIES" -> {
-                    val cookies = fullCookieString()
+                    val cookies = fullCookieString(tabIndex)
                     JSONObject().apply {
                         put("ok", true)
                         put("cookieString", cookies)
                     }.toString()
                 }
 
+                "NOTIFY_ACCOUNT_SAVED" -> {
+                    val email = msg.optString("email", "")
+                    val user = msg.optString("user", "")
+                    main.post {
+                        updateBottomButtonsUi()
+                        refreshUi()
+                        val label = user.ifBlank { email }.ifBlank { "Account" }
+                        toast("✅ Saved $label (Mail + Cookie)")
+                    }
+                    JSONObject().apply { put("ok", true) }.toString()
+                }
+
                 "CLEAR_IG_AND_NEXT" -> {
-                    val rotate = msg.optBoolean("rotateDevice", true)
-                    val (deskOn, pool) = withState(save = false) {
-                        it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
-                    }
-                    val redirectUrl = if (msg.has("redirectUrl")) {
-                        msg.optString("redirectUrl").ifBlank { LOGIN_URL }
-                    } else {
-                        LOGIN_URL
-                    }
-                    val navigate = msg.optBoolean("navigate", true)
-                    val prevLive = lastLiveGeoCc
-                    val geo = fetchLiveIpGeo(forceRefresh = true)
-                    val baseFp = if (rotate && extra.optString("ua").isNotBlank()) {
-                        extra
-                    } else if (rotate) {
-                        buildFallbackFp(deskOn, pool)
-                    } else {
-                        withState(save = false) { it.optJSONObject("deviceProfile") } ?: buildFallbackFp(deskOn, pool)
-                    }
-                    val nextFp = applyIpGeoToProfile(baseFp, geo, prevLive)?.also { fp ->
-                        withState {
-                            it.put("multiLang", false)
-                            it.put("deviceProfile", fp)
-                        }
-                    }
-                    if (nextFp != null) {
-                        pendingFp = nextFp
-                    }
-                    wipeStorageAndCookiesAsync(destroyFirst = true) {
-                        navigateFresh(redirectUrl, recreateInstance = true, navigate = navigate)
-                    }
-                    JSONObject().apply {
-                        put("ok", true)
-                        put("deviceProfile", nextFp ?: JSONObject.NULL)
-                    }.toString()
+                    val openStart = msg.optBoolean("openStartPage", true)
+                    val redirectUrl = msg.optString("redirectUrl").ifBlank { SIGNUP_URL }
+                    val navigate = msg.optBoolean("navigate", !openStart)
+                    rotateAndReloadTab(
+                        tabIndex = tabIndex,
+                        navigate = navigate,
+                        redirectUrl = redirectUrl,
+                        openStartPage = openStart
+                    )
+                    JSONObject().apply { put("ok", true) }.toString()
                 }
 
                 "OPEN_IG_LOGIN" -> {
-                    val (deskOn, pool) = withState(save = false) {
-                        it.optBoolean("desktopMode", false) to normalizeDevicePool(it.optString("devicePool", "mix"))
-                    }
-                    val prevLive = lastLiveGeoCc
-                    val geo = fetchLiveIpGeo(forceRefresh = false)
-                    var fp = withState(save = false) { it.optJSONObject("deviceProfile") }
-                    val poolOk = fp != null && (
-                        deskOn ||
-                            pool == "mix" ||
-                            (pool == "iphone" && fp.optString("osFamily").equals("iOS", ignoreCase = true)) ||
-                            (pool == "android" && !fp.optString("osFamily").equals("iOS", ignoreCase = true))
-                        )
-                    if ((fp == null || !poolOk || fp.optString("ua").isBlank() || fp.optBoolean("isDesktop", false) != deskOn)) {
-                        fp = if (extra.optString("ua").isNotBlank()) extra else buildFallbackFp(deskOn, pool)
-                    }
-                    fp = applyIpGeoToProfile(fp, geo, prevLive)
-                    if (fp != null) {
-                        withState {
-                            it.put("multiLang", false)
-                            it.put("deviceProfile", fp)
-                        }
-                        pendingFp = fp
-                    }
-                    navigateFresh(LOGIN_URL, recreateInstance = false, navigate = true)
+                    navigateFreshTab(tabIndex, LOGIN_URL, recreateInstance = false, navigate = true, openStartPage = false)
                     JSONObject().apply { put("ok", true) }.toString()
                 }
 
@@ -2434,7 +3237,7 @@ class MainActivity : ComponentActivity() {
                 ?: throw IllegalStateException("MediaStore insert failed for $fileName")
             try {
                 val out = contentResolver.openOutputStream(uri)
-                    ?: throw IllegalStateException("Downloads/$fileName (\u09b2\u09bf\u0996\u09a4\u09c7 \u09ac\u09cd\u09af\u09b0\u09cd\u09a5)")
+                    ?: throw IllegalStateException("Downloads/$fileName write failed")
                 out.use { it.write(bytes) }
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -2465,60 +3268,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun formatFpBadgeShort(fp: JSONObject?): String {
+        if (fp == null) return "FP: ready"
+        val isDeskFp = fp.optBoolean("isDesktop", false)
+        val isIosFp = fp.optString("osFamily").equals("iOS", ignoreCase = true)
+        val devTag = if (isDeskFp) {
+            fp.optString("osFamily", "Desktop")
+        } else if (isIosFp) {
+            fp.optString("rawModel", "").ifBlank { "iPhone" }
+        } else {
+            val b = fp.optString("brand", "").trim()
+            val m = fp.optString("model", "").trim()
+            if (b.isNotBlank() && !m.startsWith(b, ignoreCase = true)) "$b $m" else m
+        }
+        val cc = fp.optString("countryCode").takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("countryCode").orEmpty()
+        val ip = fp.optString("ip").takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("ip").orEmpty()
+        val locTag = if (cc.isNotBlank()) "EN/$cc" else "EN"
+        val ipTag = if (ip.isNotBlank()) " · $ip" else ""
+        return "$devTag · $locTag$ipTag"
+    }
+
     private fun refreshUi() {
         if (!::statusView.isInitialized) return
-        val snap = withState(save = false) { st ->
-            val deskOn = st.optBoolean("desktopMode", false)
-            val pool = normalizeDevicePool(st.optString("devicePool", "mix"))
-            updateDesktopButtonUi(deskOn)
-            updatePoolButtonUi(pool)
-            val fp = st.optJSONObject("deviceProfile")
-            val cc = fp?.optString("countryCode")?.takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("countryCode").orEmpty()
-            val did = fp?.optString("webDeviceId")?.trim().orEmpty()
-            val ip = fp?.optString("ip")?.takeIf { it.isNotBlank() } ?: cachedIpGeo?.optString("ip").orEmpty()
-            val fpStr = if (fp != null && (fp.optString("model").isNotBlank() || fp.optString("osFamily").isNotBlank())) {
-                val isDeskFp = fp.optBoolean("isDesktop", false)
-                val isIosFp = fp.optString("osFamily").equals("iOS", ignoreCase = true)
-                val modeTag = if (isDeskFp) "DESK" else "MOB"
-                val devTag = if (isDeskFp) {
-                    fp.optString("osFamily", "Desktop")
-                } else if (isIosFp) {
-                    fp.optString("rawModel", "").ifBlank { fp.optString("model", "iPhone") }
-                } else {
-                    val b = fp.optString("brand", "").trim()
-                    val m = fp.optString("model", "").trim()
-                    if (b.isNotBlank() && !m.startsWith(b, ignoreCase = true)) "$b $m" else m
-                }
-                val verTag = if (isDeskFp) {
-                    "C${fp.optString("browserMajor", fp.optString("chromeMajor"))}"
-                } else if (isIosFp) {
-                    "iOS${fp.optString("chPlatformVer")}"
-                } else {
-                    "A${fp.optString("androidVer")} C${fp.optString("chromeMajor")}"
-                }
-                val locTag = if (cc.isNotBlank()) "EN/$cc" else "EN"
-                val didTag = if (did.length >= 4) " · id:${did.take(4).lowercase(Locale.ROOT)}" else ""
-                val senderOn = st.optBoolean("webSenderEnabled", true)
-                val reqFresh = lastWebReqStatus.isNotBlank() && (System.currentTimeMillis() - lastWebReqAt < 15000L)
-                val senderTag = if (!senderOn) {
-                    " · Sender:OFF"
-                } else if (reqFresh) {
-                    " · Web:$lastWebReqStatus"
-                } else {
-                    " · Sender:ON"
-                }
-                val ipTag = if (ip.isNotBlank()) " · $ip" else ""
-                "$modeTag $devTag \u00b7 $verTag \u00b7 $locTag$didTag$senderTag$ipTag"
-            } else {
-                "FP: rotating\u2026"
-            }
-            val status = st.optString("statusMsg", "Ready")
-            val qLen = st.optJSONArray("queue")?.length() ?: 0
-            val done = st.optInt("completedCount", 0)
-            val skipped = st.optInt("skippedCount", 0)
-            "\u3014$qLen ID \u00b7 \u09b8\u09ab\u09b2 $done \u00b7 \u09b8\u09cd\u0995\u09bf\u09aa $skipped\u3015 $status \u00b7 $fpStr"
+        updateBottomButtonsUi()
+        val p = proxySettings
+        val proxyOn = p.enabled && p.isConfigured()
+        val proxyTag = if (proxyOn) {
+            "● Proxy ON (${p.shortLabel()})"
+        } else if (p.isConfigured()) {
+            "○ Proxy OFF (${p.shortLabel()})"
+        } else {
+            "○ Direct IP"
         }
-        statusView.text = snap
+        val fpStr = formatFpBadgeShort(activeTab().fp ?: withState(save = false) { it.optJSONObject("deviceProfile") })
+        val statusMsg = withState(save = false) { it.optString("statusMsg", "Ready") }
+        statusView.setTextColor(Color.parseColor(if (proxyOn) "#4ADE80" else "#94A3B8"))
+        statusView.text = "$proxyTag · $fpStr · $statusMsg"
     }
 
     private fun toast(msg: String) {
